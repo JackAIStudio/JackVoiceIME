@@ -9,11 +9,11 @@ import io.kotest.core.spec.style.BehaviorSpec
 import io.kotest.matchers.shouldBe
 
 /**
- * 一段识别好的文字最后落到哪儿。
+ * 一段识别好的文字最后落到哪儿、要不要记成待办。
  *
- * 这套规则以前是不存在的——只有「有光标就插、没有就排队等下次光标」。
+ * 落点这套规则以前是不存在的——只有「有光标就插、没有就排队等下次光标」。
  * 于是从通知栏按停的人（他只是想记一下）会在下次随便打开某个输入框时
- * 被自动插入，实测会落进另一个 App 的搜索框。这里把四种组合钉死，
+ * 被自动插入，实测会落进另一个 App 的搜索框。这里把组合钉死，
  * 免得以后又有人把 `Copy` 改回 `pending`。
  */
 class VoiceDeliveryTest :
@@ -44,6 +44,76 @@ class VoiceDeliveryTest :
 
             Then("光标不在也复制") {
                 resolve(VoiceStopSource.Notification, targetReady = false) shouldBe VoiceDelivery.Copy
+            }
+        }
+
+        Given("被外部打断（来电、引擎断开）") {
+            Then("面板起头、有光标：照旧插进去") {
+                // 他本来就守着这个输入框，电话挂断不是他的错，字该落在原地。
+                resolve(VoiceStopSource.Interrupted, targetReady = true) shouldBe VoiceDelivery.Insert
+            }
+
+            Then("通知栏起头、有光标也不插，只复制") {
+                // 他从头到尾没表示过要往哪个框里插。复制是可逆的，插入不是。
+                VoiceDelivery.resolve(
+                    VoiceStopSource.Interrupted,
+                    targetReady = true,
+                    origin = VoiceOrigin.Notification,
+                ) shouldBe VoiceDelivery.Copy
+            }
+        }
+    })
+
+/**
+ * 哪一轮算待办。
+ *
+ * 规矩只有一条：**从通知栏起头、也在通知栏结束**。
+ * 手机上的两个入口语义完全不同——点键盘上的麦克风是「我要往这个框里打字」，
+ * 拉通知栏点一下是「我人在外面，想起来一件事」。
+ */
+class VoiceMemoFilingTest :
+    BehaviorSpec({
+        fun file(
+            origin: VoiceOrigin,
+            source: VoiceStopSource,
+            hasText: Boolean = true,
+        ) = VoiceDelivery.shouldFileAsMemo(origin, source, hasText)
+
+        Given("两头都在通知栏") {
+            Then("记成待办") {
+                file(VoiceOrigin.Notification, VoiceStopSource.Notification) shouldBe true
+            }
+
+            Then("没识别出文字就不记，别留一条空待办") {
+                file(VoiceOrigin.Notification, VoiceStopSource.Notification, hasText = false) shouldBe false
+            }
+        }
+
+        Given("通知栏起头，但用户在面板上按停") {
+            Then("不记待办——他后来还是回到输入框边上，那就是想插字") {
+                file(VoiceOrigin.Notification, VoiceStopSource.Panel) shouldBe false
+            }
+        }
+
+        Given("面板起头") {
+            Then("面板结束：不记，那是正常及时输入") {
+                file(VoiceOrigin.Panel, VoiceStopSource.Panel) shouldBe false
+            }
+
+            Then("半路拉通知栏按停也不记，只是顺手") {
+                file(VoiceOrigin.Panel, VoiceStopSource.Notification) shouldBe false
+            }
+        }
+
+        Given("通知栏起头，中途被电话打断") {
+            Then("照记——用户没做选择，不能让一通电话把这件事弄丢") {
+                file(VoiceOrigin.Notification, VoiceStopSource.Interrupted) shouldBe true
+            }
+        }
+
+        Given("面板起头，中途被打断") {
+            Then("不记——这一轮他本来就是来打字的") {
+                file(VoiceOrigin.Panel, VoiceStopSource.Interrupted) shouldBe false
             }
         }
     })

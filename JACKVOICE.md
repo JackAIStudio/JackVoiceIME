@@ -13,7 +13,7 @@
 | 位置 | 内容 |
 |---|---|
 | `app/…/ime/voice/` | 语音：面板、录音、识别、词典、历史 |
-| `app/…/ui/jackvoice/` | 主界面四个 Tab（首页 / 历史记录 / 词典 / 设置） |
+| `app/…/ui/jackvoice/` | 主界面五个 Tab（首页 / 历史记录 / 待办 / 词典 / 设置） |
 | `lexicon/` | **词库唯一源头**（`.ts`）+ 导出到 assets 的脚本 |
 
 ## 系统里显示的名字
@@ -413,6 +413,98 @@ VoiceResidentService（specialUse 前台服务，只在空闲时挂着）
 
 **任何时刻通知栏里只有一条 JackVoice**：开始录音时常驻那条让位给「正在聆听」，
 录完自动挂回来（`VoiceSession.finishCapture` 里 `ensure`）。
+
+## 待办：两头都在通知栏的那一轮
+
+手机上两个入口的语义本来就不一样，这里把它变成一条**落盘**的规矩：
+
+| 开始 | 结束 | 结果 |
+|---|---|---|
+| 键盘面板麦克风 | 面板 / 通知栏 | 正常及时输入（插光标或复制），**不进待办** |
+| 通知栏 | 面板 | 插光标——他后来还是回到输入框边上了 |
+| 通知栏 | 通知栏 | 复制到剪贴板 **+ 记成待办** |
+| 通知栏 | 被电话打断 | 复制 **+ 记成待办**（用户没做选择，不能让一通电话把事弄丢） |
+
+判定收在 `VoiceDelivery.shouldFileAsMemo(origin, stop, hasText)`，
+两个来源各记各的：`VoiceOrigin` 在 `start()` 时定下、整轮不变；
+`VoiceStopSource` 在 `stop()` 时定。**别只看发起**——从通知栏起头常常只是图省事
+（不用先把键盘叫出来），说着说着人回到输入框点面板停，那就是要插字。
+
+`VoiceStopSource.Interrupted` 是给「用户没按任何东西」留的：来电抢走音频焦点、
+引擎出错、超时兜底、状态自愈。以前这些一律记成 `Panel`，于是「通知栏起头 +
+一通电话」会被判成「他要去插字」——那一刻他根本没看屏幕。
+
+### 两个必须注意的坑
+
+1. **写待办要放在 `deliver()` 最前面，而且要用传进来的 `host`。**
+   `onFinal` 的顺序是「先 `finishCapture(host)`（里面把 `captureHost` 置空）、
+   再 `deliver(...)`」。从通知栏起的那一轮 `service` 本来就是 null，
+   再去读 `captureHost` 两头都空，待办会被静默吞掉——而这恰恰是唯一需要它的路径。
+   模拟器上实测踩过，`fileAsMemoIfNeeded(text, source, host)` 现在显式收 host。
+2. **落盘和落点是两套判断。** 待办只认两头都在通知栏，但它**照样复制到剪贴板**：
+   两条路一起走，谁也不占谁。改 `resolve()` 时别顺手把待办也塞进去。
+
+### 手机待办页
+
+主界面第五个 Tab「待办」（`Tab.Memos`），数据在 `VoiceMemos`（`files/voice_memos.json`）。
+字段名与 macOS 端 `MemoItem` 逐字对齐（`id` / `text` / `createdAtMs` / `completed` /
+`source`，`source` 固定 `phone`），云同步接上之后两边直接对得上。
+
+- **只读**：能看、能复制、能删，**不能勾完成**。勾完成统一回 Mac 做，
+  省掉两边逐条比时间戳的整套逻辑。
+- 首页在有内容时多一行「N 条待办」入口，点它跳到待办页。
+- `persist()` 写的是 `{format:"jackvoice-memos-v1", memos:[...]}`；
+  `ensureLoaded()` 必须取 `.memos`，**不能把整个文件当数组解析**
+  （踩过：写的是对象、读的是数组，重启后永远是空的）。老版本的纯数组格式仍兼容。
+
+### 云同步：`memos.json`
+
+与词库**同一个桶、同一套凭据**，但对象分开：`memos.json`
+（`VoiceMemosSyncClient` / `VoiceMemosSyncManager`）。
+
+**为什么不塞进 `glossary.json`**：那边是「两端都可能改同一批条目」的三方合并，
+这边是「手机只新建、Mac 全权」。语义差这么多，混一个文件会让两套逻辑互相污染。
+
+| | 词库 | 待办 |
+|---|---|---|
+| 对象 | `glossary.json` | `memos.json` |
+| 谁能改 | 两端都能改 | 手机只新建，Mac 管状态 |
+| 合并 | 三方合并（base/local/remote） | 按 id 并集，**同 id 云端优先** |
+
+**同 id 云端优先**这条最容易写反，而且写反了不报错——只会让「在 Mac 上勾掉的
+待办，下次同步又变回未完成」。单元测试里专门钉了一遍（`VoiceMemosMergeTest`）。
+
+**顺序是死的**：`VoiceMemos.add()` 先落盘 → `VoiceMemosSyncManager.onLocalChange()`
+才异步推。推失败只更新状态行，不影响已经记下的内容，下次联网自动补。
+
+**触发点**：终稿写入后（1.5 秒防抖，连着说几句只推一次）、主界面回前台、
+待办页打开、主界面每 30 秒一次、以及待办页底部的「立即同步到 Mac」。
+
+**Mac 侧**（`memos_sync.rs`）反过来拉：启动、窗口聚焦、每 60 秒各一次，
+待办面板上还有「同步」按钮。它把云端并进本地，再把本地多的推回去，
+所以桌面记的待办手机上也看得到。
+
+删除要留**墓碑**：在 Mac 上删掉一条手机来的待办，光从 `memos.json` 移除不够——
+下次同步云端那份会被当成「云端有、本地没有」又追加回来。删掉的 id 记进
+`memos-sync-state.json` 的 `deletedIds`，合并时跳过；撤销删除（前端有 undo）时摘掉。
+
+### 调试：没有真麦克风怎么验
+
+模拟器没有音频输入，识别结果恒为 0 字，「终稿之后该不该进待办」这条链路走不到。
+`VoiceResidentReceiver` 上有一条**只在 debug 生效**的注入广播，它不改判定逻辑，
+只是把「识别出什么字」换成外部给的，走的还是 `onFinal → deliver → fileAsMemoIfNeeded`：
+
+```sh
+R=com.osfans.trime.debug/com.osfans.trime.ime.voice.VoiceResidentReceiver
+# 开始一轮（等价于点通知栏那条）
+adb shell am broadcast -a com.osfans.trime.voice.START -n $R
+# 注入终稿，假装从通知栏结束
+adb shell am broadcast -a com.osfans.trime.voice.DEBUG_INJECT_FINAL -n $R \
+  --es text "买牛奶" --es stop notification --es origin notification
+```
+
+`stop` 取 `panel` / `notification` / `interrupted`，`origin` 取 `panel` / `notification`。
+正式版里 `VoiceSession.injectFinalForTesting` 直接 return（`BuildConfig.DEBUG` 为 false）。
 
 ### 三个坑，都实测过
 

@@ -173,7 +173,14 @@ object MicStatus {
             runCatching {
                 ctx.checkPermission(Manifest.permission.RECORD_AUDIO, Process.myPid(), Process.myUid())
             }.getOrNull() == PackageManager.PERMISSION_GRANTED
-        if (!granted) return Reason.PermissionDenied
+        if (!granted) {
+            // 只在失败时打日志。以前这里静默返回，于是「点了通知没反应」
+            // 只能靠猜是权限还是 AppOps 挡的（真机实测踩过）。
+            Timber.w(
+                "RECORD_AUDIO 未授予：pid=${Process.myPid()} uid=${Process.myUid()} pkg=${ctx.packageName}",
+            )
+            return Reason.PermissionDenied
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val ops = runCatching { ctx.getSystemService(AppOpsManager::class.java) }.getOrNull()

@@ -350,21 +350,29 @@ class VoiceCaptureService : Service() {
          *
          * 这里**不依赖录音那条前台服务**：它这时候已经停了（终稿一到就收摊），
          * 而回执要比它活得久一点，所以拿应用上下文自己发一条普通通知。
+         *
+         * @param filed 这一轮是否也记进了待办。两头都在通知栏的那一轮是这样，
+         *              文案要说出来，否则用户不知道待办页里那条是打哪儿来的。
          */
         fun notifyCopied(
             ctx: Context,
             text: String,
+            filed: Boolean = false,
         ) {
             runCatching {
                 val app = ctx.applicationContext
                 ensureCopiedChannel(app)
-                notificationManager(app)?.notify(COPIED_NOTIFICATION_ID, buildCopiedNotification(app, text))
+                notificationManager(app)?.notify(
+                    COPIED_NOTIFICATION_ID,
+                    buildCopiedNotification(app, text, filed),
+                )
             }.onFailure { Timber.w(it, "发「已复制」通知失败") }
         }
 
         private fun buildCopiedNotification(
             ctx: Context,
             text: String,
+            filed: Boolean,
         ): Notification {
             val openIntent =
                 PendingIntent.getActivity(
@@ -375,9 +383,16 @@ class VoiceCaptureService : Service() {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
             val preview = VoiceNotificationText.latestSentence(text, COPIED_PREVIEW_CHARS)
+            // 记进待办的那一轮，标题就直说；点开去主界面看。
+            val title =
+                if (filed) {
+                    ctx.getString(R.string.voice_copied_title_memo)
+                } else {
+                    ctx.getString(R.string.voice_copied_title)
+                }
             return NotificationCompat.Builder(ctx, COPIED_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_trime_status)
-                .setContentTitle(ctx.getString(R.string.voice_copied_title))
+                .setContentTitle(title)
                 .setContentText(ctx.getString(R.string.voice_copied_hint))
                 .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
                 // 这条是「事办完了」的回执，不是正在进行的任务：可以划掉，也不挂着。

@@ -46,6 +46,8 @@ import com.osfans.trime.ime.voice.VoiceAudioPlayer
 import com.osfans.trime.ime.voice.VoiceDictionary
 import com.osfans.trime.ime.voice.VoiceFailure
 import com.osfans.trime.ime.voice.VoiceHistory
+import com.osfans.trime.ime.voice.VoiceMemos
+import com.osfans.trime.ime.voice.VoiceMemosSyncManager
 import com.osfans.trime.ime.voice.VoicePrefs
 import com.osfans.trime.ime.voice.VoiceResidentService
 import com.osfans.trime.ime.voice.VoiceStats
@@ -63,7 +65,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * JackVoice 主界面。对标 Typeless 的四个 Tab：首页 / 历史记录 / 词典 / 设置。
+ * JackVoice 主界面。对标 Typeless 的五个 Tab：首页 / 历史记录 / 待办 / 词典 / 设置。
  *
  * 全部用原生 View 手搭——Trime 没有引 Material 组件库，为这一个界面也不值得引。
  * 配色、圆角、留白都按 Typeless 的量级来。
@@ -79,6 +81,15 @@ class JackVoiceActivity :
     ) {
         Home("首页", R.drawable.ic_jv_home),
         History("历史记录", R.drawable.ic_baseline_list_alt_24),
+
+        /**
+         * 手机待办。
+         *
+         * 条目只有一个来源：**从通知栏起头、也在通知栏说完**的那一轮
+         * （见 [com.osfans.trime.ime.voice.VoiceDelivery.shouldFileAsMemo]）。
+         * 放在历史右边，是因为它俩是「我说过什么」和「我要做什么」的邻居。
+         */
+        Memos("待办", R.drawable.ic_jv_memo),
         Dictionary("词典", R.drawable.ic_baseline_book_24),
         Settings("设置", R.drawable.ic_baseline_settings_24),
     }
@@ -131,16 +142,29 @@ class JackVoiceActivity :
         )
 
         val bar = buildBar()
-        root.addView(
+        // 底栏要分两层放：**内层固定 62dp 装图标和文字，外层只负责吃掉系统栏的
+        // 安全区**。以前是一层，把 `updatePadding(bottom = inset)` 加在那个
+        // 62dp 固定的容器上——手势导航的安全区一大，62dp 里能用的就只剩几十像素，
+        // 图标被压扁、文字直接消失（实测 API 36 上就是这样）。
+        // 高度交给 wrap_content，安全区就不会再从内容里抢地方。
+        val barOuter =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+        barOuter.addView(
             bar.first,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Jv.dp(this, 62)),
+        )
+        root.addView(
+            barOuter,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
         barItems = bar.second
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             content.updatePadding(top = bars.top)
-            bar.first.updatePadding(bottom = bars.bottom)
+            barOuter.updatePadding(bottom = bars.bottom)
             insets
         }
 
@@ -160,11 +184,14 @@ class JackVoiceActivity :
     override fun onResume() {
         super.onResume()
         GlossarySyncManager.onForeground(this)
+        // 待办也拉一次：Mac 上新建的、勾过状态的，回到这里就能看见。
+        VoiceMemosSyncManager.onForeground(this)
         syncTicker?.cancel()
         syncTicker = lifecycleScope.launch {
             while (true) {
                 delay(30_000)
                 GlossarySyncManager.onForeground(this@JackVoiceActivity)
+                VoiceMemosSyncManager.onForeground(this@JackVoiceActivity)
             }
         }
         // 用户在这里改过 API Key / 引擎 / 开关，回到前台时重新对一次条件：
@@ -251,6 +278,7 @@ class JackVoiceActivity :
             when (tab) {
                 Tab.Home -> homePage()
                 Tab.History -> historyPage()
+                Tab.Memos -> memosPage()
                 Tab.Dictionary -> dictionaryPage()
                 Tab.Settings -> settingsPage()
             }
@@ -315,6 +343,23 @@ class JackVoiceActivity :
         streakRow.addView(Jv.statCell(this, "${stats.longestStreakDays}", "天", "最长连续"), weight())
         streakCard.addView(streakRow)
         col.addView(streakCard)
+
+        // 待办入口。底栏已经有那一格，这里再放一行是因为**底栏那格只有图标和字**，
+        // 用户看不出里面攒了几条。有内容时才出现，空的时候不占地方。
+        val memoCount = VoiceMemos.size(this)
+        if (memoCount > 0) {
+            col.addView(
+                Jv.row(
+                    this,
+                    getString(R.string.voice_memo_badge_count, memoCount),
+                    getString(R.string.voice_memo_hint),
+                    chevron = true,
+                ) { select(Tab.Memos) }.let {
+                    // Jv.row 返回的是裸 View，套一层卡片才有圆角和留白。
+                    Jv.card(this).apply { addView(it) }
+                },
+            )
+        }
 
         return Jv.page(col)
     }
@@ -731,6 +776,147 @@ class JackVoiceActivity :
             retryingEntryId = null
             select(Tab.History)
         }
+    }
+
+    // ── 待办 ────────────────────────────────────────────────────────────
+
+    /**
+     * 手机待办。
+     *
+     * 条目只有一个来源：**从通知栏起头、也在通知栏说完**的那一轮。
+     * 在面板上点麦克风说的，一律不进这里——那是「我要往这个框里打字」，
+     * 文字已经插进去了，再进待办只会多出一份重复的东西。
+     *
+     * 这里**只读**：能看、能复制、能删，不能勾完成。勾完成统一回 Mac 上做，
+     * 省掉两边逐条比时间戳的整套逻辑；手机上留在外面的那点时间，
+     * 用户要的只是「别把这事忘了」。
+     */
+    private fun memosPage(): View {
+        val col = Jv.column(this)
+        col.addView(Jv.pageTitle(this, getString(R.string.voice_memo_title)))
+
+        val all = VoiceMemos.list(this)
+        if (all.isEmpty()) {
+            val empty = Jv.card(this)
+            empty.addView(
+                Jv.text(this, getString(R.string.voice_memo_empty_title), 16f, Jv.TEXT, bold = true).apply {
+                    setPadding(Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 18), 0)
+                },
+            )
+            empty.addView(
+                Jv.text(this, getString(R.string.voice_memo_empty_desc), 13f, Jv.TEXT2).apply {
+                    setPadding(Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 8), Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 18))
+                    setLineSpacing(Jv.dp(this@JackVoiceActivity, 4).toFloat(), 1f)
+                },
+            )
+            col.addView(empty)
+            return Jv.page(col)
+        }
+
+        // 按天分组，和 historyPage 一致：同一套时间感，用户不用学两遍。
+        val dayFmt = SimpleDateFormat("yyyy 年 M 月 d 日", Locale.CHINA)
+        val timeFmt = SimpleDateFormat("HH:mm", Locale.CHINA)
+        var lastDay = ""
+        all.forEach { memo ->
+            val day = dayFmt.format(Date(memo.createdAtMs))
+            if (day != lastDay) {
+                lastDay = day
+                col.addView(Jv.sectionLabel(this, day))
+            }
+            col.addView(memoCard(memo, timeFmt))
+        }
+
+        col.addView(
+            Jv.text(this, getString(R.string.voice_memo_footer, all.size), 12f, Jv.TEXT2).apply {
+                setPadding(Jv.dp(this@JackVoiceActivity, 20), Jv.dp(this@JackVoiceActivity, 14), Jv.dp(this@JackVoiceActivity, 20), 0)
+            },
+        )
+        // 同步状态 + 手动重试。文案由 manager 统一给，别在这儿再拼一遍——
+        // 两处各写一份的结果是「一边说已同步、一边说失败」。
+        col.addView(
+            Jv.text(this, VoiceMemosSyncManager.summary(this), 12f, Jv.TEXT2).apply {
+                setPadding(Jv.dp(this@JackVoiceActivity, 20), Jv.dp(this@JackVoiceActivity, 6), Jv.dp(this@JackVoiceActivity, 20), 0)
+            },
+        )
+        if (VoiceMemosSyncManager.configured(this)) {
+            col.addView(
+                iconText(getString(R.string.voice_memo_sync_now)) {
+                    toast(getString(R.string.voice_memo_syncing))
+                    lifecycleScope.launch {
+                        val report = VoiceMemosSyncManager.syncNow(this@JackVoiceActivity)
+                        val message =
+                            when {
+                                report.error != null -> getString(R.string.voice_memo_sync_failed, report.error)
+                                else -> getString(R.string.voice_memo_sync_done, report.uploaded, report.downloaded)
+                            }
+                        toast(message)
+                        select(Tab.Memos)
+                    }
+                },
+            )
+        }
+        return Jv.page(col)
+    }
+
+    /**
+     * 一条待办。
+     *
+     * 和历史的卡片刻意做得像，但少了「能不能听」那一列——待办不是录音，
+     * 它只是提醒你「还有这件事」。右上角那个时间说明它是**什么时候**想起来的。
+     */
+    private fun memoCard(
+        memo: VoiceMemos.Memo,
+        timeFmt: SimpleDateFormat,
+    ): View {
+        val card = Jv.card(this, Jv.CARD, 16)
+        val pad16 = Jv.dp(this@JackVoiceActivity, 16)
+
+        val header =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(pad16, Jv.dp(this@JackVoiceActivity, 14), pad16, 0)
+            }
+        // 时间靠左，和历史的卡片对齐。
+        header.addView(
+            Jv.text(this, timeFmt.format(Date(memo.createdAtMs)), 13f, Jv.TEXT2),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        // 来源说明：告诉用户「这条是在外面说的」，免得以为是电脑上记的。
+        header.addView(Jv.text(this, getString(R.string.voice_memo_hint), 12f, Jv.TEXT2))
+        card.addView(header)
+
+        card.addView(
+            Jv.text(this, memo.text, 16f, Jv.TEXT).apply {
+                setPadding(pad16, Jv.dp(this@JackVoiceActivity, 8), pad16, 0)
+                setLineSpacing(Jv.dp(this@JackVoiceActivity, 5).toFloat(), 1f)
+            },
+        )
+
+        // 操作区：复制靠左、删除永远贴右（和历史卡片同一套规矩）。
+        val actions =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(pad16, Jv.dp(this@JackVoiceActivity, 8), pad16, Jv.dp(this@JackVoiceActivity, 12))
+            }
+        actions.addView(
+            iconText(getString(R.string.voice_memo_copy)) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("JackVoice", memo.text))
+                toast(getString(R.string.voice_memo_copied))
+            },
+        )
+        actions.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        actions.addView(
+            iconText(getString(R.string.voice_memo_delete)) {
+                VoiceMemos.delete(this, memo.id)
+                toast(getString(R.string.voice_memo_deleted))
+                select(Tab.Memos)
+            },
+        )
+        card.addView(actions)
+        return card
     }
 
     private fun iconText(

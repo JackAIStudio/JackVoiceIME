@@ -212,7 +212,9 @@ class VoiceResidentService : Service() {
                 VoiceSession.isCapturing() -> VoiceSession.stop(VoiceStopSource.Notification)
 
                 else -> {
-                    if (!VoiceSession.start(ctx)) {
+                    // 发起来源记成通知栏：这一轮如果也在通知栏结束，就进待办。
+                    // 见 [VoiceDelivery.shouldFileAsMemo]。
+                    if (!VoiceSession.start(ctx, VoiceOrigin.Notification)) {
                         // 没起来（没权限 / 没配 Key）：通知栏没法解释，退回主界面让用户看。
                         Timber.w("从通知栏开录失败，打开主界面")
                         runCatching {

@@ -40,6 +40,33 @@ class VoiceResidentReceiver : BroadcastReceiver() {
             // 二是万一某个 ROM 的卡片只认广播时还有个入口。
             VoiceResidentService.ACTION_START -> VoiceResidentService.toggleDictation(ctx)
 
+            // 调试专用：把一段现成文字当成这一轮终稿喂进去。
+            //
+            // 模拟器没有真实麦克风输入，识别结果恒为 0 字，「终稿到达之后
+            // 该不该进待办」这条链路在模拟器上根本走不到。用这条广播就能跑一次
+            // 真实的 deliver（判定逻辑一点不改），见 [VoiceSession.injectFinalForTesting]。
+            //
+            // 正式版里 VoiceSession 那侧会直接 return，广播本身没有副作用。
+            ACTION_DEBUG_INJECT_FINAL -> {
+                val text = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+                // 默认按「通知栏结束」注入：这是要验证的主路径。
+                // 要测别的结束来源就传 `--es stop panel|notification|interrupted`。
+                val stop =
+                    when (intent.getStringExtra(EXTRA_STOP)) {
+                        "panel" -> VoiceStopSource.Panel
+                        "interrupted" -> VoiceStopSource.Interrupted
+                        else -> VoiceStopSource.Notification
+                    }
+                // 发起来源一般由 START 广播决定；要单测判定矩阵时才覆盖它。
+                val origin =
+                    when (intent.getStringExtra(EXTRA_ORIGIN)) {
+                        "panel" -> VoiceOrigin.Panel
+                        "notification" -> VoiceOrigin.Notification
+                        else -> null
+                    }
+                if (text.isNotBlank()) VoiceSession.injectFinalForTesting(text, stop, origin)
+            }
+
             // 划掉之后补发。这里刻意**先判断条件**，
             // 否则用户刚在设置里关了开关，它还会再冒出来一次。
             ACTION_REPOST -> {
@@ -60,5 +87,26 @@ class VoiceResidentReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_REPOST = "com.osfans.trime.voice.RESIDENT_REPOST"
+
+        /**
+         * 调试专用：注入一段终稿文字。只在 debug 构建里有效果，
+         * 见 [VoiceSession.injectFinalForTesting]。
+         *
+         * ```
+         * adb shell am broadcast -a com.osfans.trime.voice.DEBUG_INJECT_FINAL \
+         *   -n com.osfans.trime.debug/com.osfans.trime.ime.voice.VoiceResidentReceiver \
+         *   --es text "买牛奶"
+         * ```
+         */
+        const val ACTION_DEBUG_INJECT_FINAL = "com.osfans.trime.voice.DEBUG_INJECT_FINAL"
+
+        /** 注入的终稿正文。 */
+        const val EXTRA_TEXT = "text"
+
+        /** 注入时假装用户从哪儿结束：`panel` / `notification` / `interrupted`。 */
+        const val EXTRA_STOP = "stop"
+
+        /** 注入时假装这一轮从哪儿发起：`panel` / `notification`。不传就沿用当前的。 */
+        const val EXTRA_ORIGIN = "origin"
     }
 }

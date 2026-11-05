@@ -202,6 +202,10 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.kotest.runner.junit5)
     testImplementation(libs.kotest.assertions.core)
+    // 待办 / 词库这些落盘格式的单元测试要用 org.json。Android SDK 里那个只是
+    // stub：JVM 单测里调用它一律抛 "not mocked"，所以本地测试补一份真实现。
+    // 只进 test 配置，不进 APK。
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.junit)
 }
 

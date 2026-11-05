@@ -250,6 +250,22 @@ object VoiceSession : VoiceEngine.Listener {
     @Volatile
     private var stopSource: VoiceStopSource = VoiceStopSource.Panel
 
+    /**
+     * 这一轮是从哪儿**发起**的。和 [stopSource] 两个分量，判的是不同的事：
+     *
+     * - [origin] 回答「用户一开始想不想往输入框里插」，整轮不变；
+     * - [stopSource] 回答「最后由谁结束了这一轮」。
+     *
+     * 只有两个都是 [VoiceOrigin.Notification] 的那一轮才进待办
+     * （见 [VoiceDelivery.shouldFileAsMemo]）——通知栏起头只说明用户偷了个懒，
+     * 没说明他不要插字；他要是中途跑回输入框点面板停了，那就是要插。
+     *
+     * 这里**不再是 Panel 默认值**：没开录就说不出这一轮从哪来。
+     * 用 null 让「还没开始」和「从面板开始」区分开。
+     */
+    @Volatile
+    private var origin: VoiceOrigin? = null
+
     /** 已识别、但因为用户在拼写 / 键盘收起而暂未上屏的文本。 */
     private val pending = StringBuilder()
 
@@ -309,6 +325,8 @@ object VoiceSession : VoiceEngine.Listener {
         disarmRetryWatchdog()
         retryingEntryId = null
         preview = null
+        // 这一轮已经结束，发起来源跟着清掉：留着它，下一次检查会读到上一轮的结论。
+        origin = null
         // 转写任务本身也要掐掉，否则它跑完还会回调一个已经销毁的 svc。
         runCatching { VoiceTranscriber.cancel() }
         listeners.clear()
@@ -336,9 +354,14 @@ object VoiceSession : VoiceEngine.Listener {
      *             通知栏那条常驻入口传自己的 Context——**键盘没展开时输入法服务
      *             可能根本不存在**，而用户要的恰恰是那种时候也能录。
      *             没有输入法就意味着没有落点，终稿会走剪贴板（见 [VoiceDelivery]）。
+     * @param origin 这一轮从哪儿发起。决定终稿要不要记成待办，
+     *               见 [VoiceDelivery.shouldFileAsMemo]。
      * @return 真的开始录了才为 true。界面据此决定要不要提示 / 退回 App。
      */
-    fun start(host: Context? = service): Boolean {
+    fun start(
+        host: Context? = service,
+        origin: VoiceOrigin = VoiceOrigin.Panel,
+    ): Boolean {
         val svc = host ?: return false
         // 已经有一轮在等前台服务起来：再点一下别再拉一次，否则会重复开录。
         if (pendingStart != null) return false
@@ -363,6 +386,9 @@ object VoiceSession : VoiceEngine.Listener {
         preview = null
         // 新一轮从面板开始，别继承上一轮「通知栏停的」那个意图。
         stopSource = VoiceStopSource.Panel
+        // 发起来源整轮不变：中途谁按的停是另一件事（[stopSource]），
+        // 别让一次点击把「这一轮本来是从通知栏起的」抹掉。
+        this.origin = origin
         // 这一轮是谁开的。没有输入法时终稿只能复制，见 [VoiceDelivery.resolve]。
         captureHost = svc.applicationContext
 
@@ -375,6 +401,9 @@ object VoiceSession : VoiceEngine.Listener {
         val probe = MicStatus.probeBeforeStart(svc)
         pendingProbe = probe
         if (probe.reason == MicStatus.Reason.PermissionDenied || probe.reason == MicStatus.Reason.MicMuted) {
+            // 这条日志以前没有，于是「点了通知没反应」只能靠猜。现在至少能看出
+            // 是权限/静音挡的，还是后面起前台服务那一步挡的。
+            Timber.w("开录被拦：${probe.reason}（origin=$origin）")
             micBlocked = probe.reason
             state = VoiceState.Idle
             notifyState()
@@ -435,7 +464,7 @@ object VoiceSession : VoiceEngine.Listener {
         // 以前的写法是 cancel()，也就是「把刚说的话删掉」——用户正在说话被一通电话
         // 打断，回来发现这一整段没了，连重新识别的机会都没有。电话挂断不是用户的错，
         // 那段声音该留。
-        DictationAudioMute.engage(svc) { stop(source = VoiceStopSource.Panel) }
+        DictationAudioMute.engage(svc) { stop(source = VoiceStopSource.Interrupted) }
         lastPartial = ""
         // 没网时这一轮照样录，只是不出字：把这件事先摆到界面上。
         asrDegraded = VoiceEngine.mode == VoiceEngine.Mode.Offline
@@ -572,6 +601,44 @@ object VoiceSession : VoiceEngine.Listener {
 
     override fun onLevel(level: Float) {
         activeListeners().forEach { it.onVoiceLevel(level) }
+    }
+
+    /**
+     * **仅调试用**：把一段现成的文字当成这一轮的终稿喂进来。
+     *
+     * 为什么需要它：模拟器没有真实麦克风输入，识别结果恒为 0 字，
+     * 「终稿到了之后该不该进待办」这条链路在模拟器上根本走不到。
+     * 而这条链路恰恰是这次改动的核心（两头都在通知栏才进待办），
+     * 光靠单元测试钉判定函数、不跑一次真实的 deliver 是不够的。
+     *
+     * 它**不改任何判定逻辑**：走的还是 [onFinal] → [deliver] → [fileAsMemoIfNeeded]
+     * 那条生产路径，只是把「识别出什么字」这一步换成外部给的。
+     *
+     * 正式版里这个方法什么都不做（`BuildConfig.DEBUG` 为 false），
+     * 也不会被任何界面调用到；入口在 [VoiceResidentReceiver] 的调试广播上。
+     */
+    fun injectFinalForTesting(
+        text: String,
+        stopAs: VoiceStopSource = VoiceStopSource.Panel,
+        originAs: VoiceOrigin? = null,
+    ) {
+        if (!com.osfans.trime.BuildConfig.DEBUG) return
+        // 模拟「用户按了哪儿结束」：真实链路里这一步发生在 stop()，
+        // 而文字要等几秒才回来，中间 `captureHost` 会被 finishCapture 清掉。
+        // 所以注入时先补上结束来源，再走 onFinal——判定逻辑一点没动。
+        stopSource = stopAs
+        // 发起来源只在测试里可覆盖：真实链路是 start() 记的，中途不会被改。
+        originAs?.let { origin = it }
+        // 真实链路里 host 是 onFinal 开头那一刻取到的局部值；这里停止动作已经做完、
+        // captureHost 可能已经被清空，所以把「这一轮的上下文」补回来，
+        // 让 deliver 走到和线上完全一样的分支。
+        // 面板没展开时 service 也是 null，最后兜到应用上下文——真实链路里
+        // 从通知栏起的那一轮就是靠 captureHost 撑着的，这里只是把它补回去。
+        if (captureHost == null) {
+            captureHost = service?.applicationContext ?: com.osfans.trime.util.appContext
+        }
+        Timber.i("调试注入终稿：${text.length} 字，origin=$origin stop=$stopSource")
+        onFinal(text)
     }
 
     override fun onFinal(text: String) {
@@ -893,12 +960,16 @@ object VoiceSession : VoiceEngine.Listener {
     }
 
     /**
-     * 结果落到哪儿：插进光标，还是复制到剪贴板。
+     * 结果落到哪儿：插进光标，还是复制到剪贴板，要不要记成待办。
      *
-     * 规则全在 [VoiceDelivery.resolve] 里，这里只负责执行。唯一的额外分支是
+     * 规则全在 [VoiceDelivery] 里，这里只负责执行。唯一的额外分支是
      * 「用户正在拼写」——那时先排队等这一轮组合结束，别把打了一半的拼音顶掉；
      * 这只对**面板停的**生效：还在打字说明人守在这个框边上，等他打完是对的。
      * 从通知栏停的一律走剪贴板，不排队、也不碰他手上的组合。
+     *
+     * **待办写在最前面**，而且不依赖任何后续分支。原因：从通知栏起头的那一轮，
+     * 键盘往往压根没展开、`service` 是 null，下面第一个 `if` 就 return 了——
+     * 把写待办放到后面，最常见的这条路径会静默失效。
      *
      * 两条路都**不影响历史**：文字和音频在 [VoiceEngine] 收尾时就写盘了。
      */
@@ -907,12 +978,16 @@ object VoiceSession : VoiceEngine.Listener {
         source: VoiceStopSource,
         host: Context,
     ) {
+        // 先记账。两头都在通知栏的一轮 = 用户在外面想起来一件事，
+        // 这条要先落盘，后面插不插、复制不复制都不影响它。
+        val filed = fileAsMemoIfNeeded(text, source, host)
+
         val svc = service
         // 没有输入法 = 没有任何输入框可插（键盘根本没展开），只能复制。
         // 这与 [VoiceDelivery.resolve] 里「targetReady=false → Copy」是同一条结论，
         // 只是这里连「问一句目标在不在」的对象都没有。
         if (svc == null) {
-            copyToClipboard(host, text)
+            copyToClipboard(host, text, filed)
             return
         }
         if (source == VoiceStopSource.Panel && svc.currentComposingText.isNotEmpty()) {
@@ -920,14 +995,53 @@ object VoiceSession : VoiceEngine.Listener {
             pending.append(text)
             if (firstPending) {
                 activeListeners().forEach { it.onVoiceStateChanged(state) }
-                toast("语音已识别，打完这行自动插入")
+                toast(if (filed) "已记进待办，打完这行自动插入" else "语音已识别，打完这行自动插入")
             }
             return
         }
-        when (VoiceDelivery.resolve(source, svc.isVoiceTargetReady())) {
+        when (VoiceDelivery.resolve(source, svc.isVoiceTargetReady(), origin ?: VoiceOrigin.Panel)) {
             VoiceDelivery.Insert -> commit(text, svc)
-            VoiceDelivery.Copy -> copyToClipboard(host, text)
+            VoiceDelivery.Copy -> copyToClipboard(host, text, filed)
         }
+    }
+
+    /**
+     * 这一轮该不该进待办；该就写下去。
+     *
+     * 规则在 [VoiceDelivery.shouldFileAsMemo]，这里只做一件事：**先落盘**。
+     * 不联网、不排队、不等任何回调——断网、TOS 没配、飞航模式都得记下来，
+     * 用户在外面按下这一下，这条就不该再丢。
+     *
+     * @return 真的写进去了才为 true，用来把「已记进待办」这句话带出去。
+     */
+    private fun fileAsMemoIfNeeded(
+        text: String,
+        source: VoiceStopSource,
+        host: Context,
+    ): Boolean {
+        val from = origin ?: VoiceOrigin.Panel
+        // 这一行是排查用的：待办只在「两头都在通知栏」时出现，用户看不到判定过程，
+        // 出了「明明从通知栏说的却没记上」这类问题时，日志里至少要能看出
+        // 发起来源和结束来源各是什么。
+        val should = VoiceDelivery.shouldFileAsMemo(from, source, text.isNotBlank())
+        Timber.i("待办判定：origin=$from stop=$source 有字=${text.isNotBlank()} → $should")
+        if (!should) return false
+        // **用传进来的 host，不要再读 captureHost。**
+        //
+        // `onFinal` 的顺序是：先 `finishCapture(host)`（里面把 `captureHost` 置空），
+        // 再 `deliver(...)`。从通知栏起头的那一轮 `service` 本来就是 null，
+        // 于是「service ?: captureHost」两头都空，这条待办会被静默吞掉——
+        // 而这恰恰是唯一需要它的那条路径（模拟器上实测踩到）。
+        // host 是 `onFinal` 开头就抓好的局部值，整轮有效。
+        val saved =
+            runCatching { VoiceMemos.add(host.applicationContext, text) }
+                .onFailure { Timber.w(it, "写入待办失败") }
+                .getOrNull() ?: return false
+        Timber.i("已记进待办：${saved.text.length} 字")
+        // 落盘之后才谈同步。推失败不影响这条已经记下的内容，
+        // 下次联网/下次打开待办页会自动补（见 VoiceMemosSyncManager）。
+        runCatching { VoiceMemosSyncManager.onLocalChange(host.applicationContext) }
+        return true
     }
 
     /**
@@ -938,10 +1052,14 @@ object VoiceSession : VoiceEngine.Listener {
      * 还可能被系统直接吞掉，所以另发一条普通通知（点它去历史页，取消直接划掉）。
      *
      * 注意剪贴板会**覆盖**用户原来的内容——这是「复制」的固有代价，不改。
+     *
+     * @param filed 这一轮是否已经记进待办。记了就在提示里说一声，
+     *              否则用户不知道「待办」那条是打哪儿来的。
      */
     private fun copyToClipboard(
         ctx: Context,
         text: String,
+        filed: Boolean = false,
     ) {
         val ok =
             runCatching {
@@ -950,13 +1068,13 @@ object VoiceSession : VoiceEngine.Listener {
             }.isSuccess
         if (!ok) {
             Timber.w("写剪贴板失败，${text.length} 字只留在历史里")
-            toast("没能复制，文字已存进历史记录", ctx)
+            toast(if (filed) "没能复制，已记进待办" else "没能复制，文字已存进历史记录", ctx)
             return
         }
-        toast("已复制到剪贴板，去粘贴", ctx)
+        toast(if (filed) "已复制，也记进待办了" else "已复制到剪贴板，去粘贴", ctx)
         // 回执走**应用上下文**：从通知栏录的那一轮输入法服务不存在，
         // 用服务去发通知会直接空指针，用户就不知道到底复制没复制。
-        runCatching { VoiceCaptureService.notifyCopied(ctx.applicationContext, text) }
+        runCatching { VoiceCaptureService.notifyCopied(ctx.applicationContext, text, filed) }
     }
 
     /**
