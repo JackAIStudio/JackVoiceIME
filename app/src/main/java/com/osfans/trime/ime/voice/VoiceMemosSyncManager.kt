@@ -161,36 +161,37 @@ object VoiceMemosSyncManager {
                     return fail(e.message ?: e.toString())
                 }
 
+            val remoteMemos = remote?.memos.orEmpty()
             val merged =
                 VoiceMemosSyncClient.merge(
                     local = local,
-                    remote = remote?.memos.orEmpty(),
+                    remote = remoteMemos,
                 )
             val localIds = local.mapTo(HashSet()) { it.id }
-            val remoteIds = remote?.memos.orEmpty().mapTo(HashSet()) { it.id }
+            val remoteIds = remoteMemos.mapTo(HashSet()) { it.id }
 
             // 云端已经有同样的内容：不必再写一遍（省一次 PUT，也少一次冲突机会）。
-            // 但仍要把云端多出来的并进本地——那是 Mac 那边新建的。
+            // 但**本地仍然要按云端那份整体对齐**——勾完成、删除都是 Mac 在做，
+            // 手机这边只是镜像。以前这里只把「云端多出来的」并进来，于是
+            // Mac 上勾掉的、删掉的，手机上永远看不到。
             val needsPush = merged.any { it.id !in remoteIds }
 
             if (!needsPush) {
-                val adopted = merged.filter { it.id !in localIds }
-                if (adopted.isNotEmpty()) VoiceMemos.mergeRemote(ctx, adopted)
+                val changed = VoiceMemos.mergeRemote(ctx, remoteMemos)
                 return report(
                     uploaded = 0,
-                    downloaded = adopted.size,
+                    downloaded = if (changed) remoteMemos.count { it.id !in localIds } else 0,
                     error = null,
                 )
             }
 
             try {
                 VoiceMemosSyncClient.push(config, merged, remote?.etag)
-                // 推成功之后才把云端内容并进本地：推失败时本地一个字都不动。
-                val adopted = merged.filter { it.id !in localIds }
-                if (adopted.isNotEmpty()) VoiceMemos.mergeRemote(ctx, adopted)
+                // 推成功之后才对齐本地：推失败时本地一个字都不动。
+                val changed = VoiceMemos.mergeRemote(ctx, merged)
                 return report(
                     uploaded = merged.count { it.id !in remoteIds },
-                    downloaded = adopted.size,
+                    downloaded = if (changed) merged.count { it.id !in localIds } else 0,
                     error = null,
                 )
             } catch (e: VoiceMemosSyncClient.ConflictException) {

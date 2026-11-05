@@ -142,10 +142,21 @@ object VoiceMemos {
     }
 
     /**
-     * 云端已有的条目合并进来（云同步接上之后用）。
+     * 把云端那一份**整体**同步进本地。
      *
-     * 按 id 去重，**本地已有的以本地为准**：同一条待办，本地这份是用户
-     * 在这台手机上看到的，不该被远端悄悄改掉。只有远端多出来的才追加。
+     * 和以前那个只追加的版本不同，这里要处理三件事：
+     *
+     * 1. **云端有、本地没有** → 追加（Mac 上新建的，或别的设备记的）
+     * 2. **两边都有** → 用云端那份覆盖本地。状态（completed）是 Mac 在维护的，
+     *    手机这边永远只是镜像；不覆盖的话，在 Mac 上勾掉的待办在手机上永远是
+     *    未完成——实测就是这个现象。
+     * 3. **本地有、云端没有** → 从本地删掉。云端是权威列表，那边删了这边就该消失。
+     *    以前不做这一步，于是「Mac 上删掉的待办手机上还在」，而且手机自己删掉的
+     *    还会被云端拉回来。
+     *
+     * 唯一的例外是**还没推上去的新条目**：本地刚记下、这一轮还没推成功时，
+     * 它确实不在云端。所以调用方必须保证「先推成功，再调这里」——
+     * [VoiceMemosSyncManager] 就是这么做的（推完才 merge）。
      *
      * @return 是否真的变了（没变就不写盘、不刷新界面）。
      */
@@ -154,13 +165,29 @@ object VoiceMemos {
         ctx: Context,
         remote: List<Memo>,
     ): Boolean {
-        if (remote.isEmpty()) return false
         ensureLoaded(ctx)
         val items = cache ?: mutableListOf<Memo>().also { cache = it }
-        val known = items.mapTo(HashSet()) { it.id }
-        val fresh = remote.filter { it.id !in known }
-        if (fresh.isEmpty()) return false
-        items.addAll(fresh)
+        val byId = remote.associateBy { it.id }
+        var changed = false
+
+        // 1 + 2：以云端为准覆盖/追加。文本也一起更新——Mac 那边不会改文本，
+        // 但真改了的话手机应该跟着变，而不是留一份旧的。
+        val next = mutableListOf<Memo>()
+        remote.forEach { incoming ->
+            val existing = items.firstOrNull { it.id == incoming.id }
+            val merged = if (existing == null) incoming else incoming.copy(source = existing.source)
+            if (existing == null || existing != merged) changed = true
+            next += merged
+        }
+
+        // 3：本地有、云端没有的，删掉。
+        val before = items.size
+        val kept = items.filter { it.id in byId }
+        if (kept.size != before) changed = true
+
+        if (!changed) return false
+        items.clear()
+        items.addAll(next)
         items.sortByDescending { it.createdAtMs }
         while (items.size > MAX_MEMOS) items.removeAt(items.size - 1)
         persist(ctx)

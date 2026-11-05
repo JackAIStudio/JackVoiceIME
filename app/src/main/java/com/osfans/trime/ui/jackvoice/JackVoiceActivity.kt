@@ -346,7 +346,8 @@ class JackVoiceActivity :
 
         // 待办入口。底栏已经有那一格，这里再放一行是因为**底栏那格只有图标和字**，
         // 用户看不出里面攒了几条。有内容时才出现，空的时候不占地方。
-        val memoCount = VoiceMemos.size(this)
+        // 只数未完成的：和待办页的列表口径一致，否则会出现「显示 3 条、点进去只有 1 条」。
+        val memoCount = VoiceMemos.list(this).count { !it.completed }
         if (memoCount > 0) {
             col.addView(
                 Jv.row(
@@ -795,7 +796,10 @@ class JackVoiceActivity :
         val col = Jv.column(this)
         col.addView(Jv.pageTitle(this, getString(R.string.voice_memo_title)))
 
-        val all = VoiceMemos.list(this)
+        // 只列**还没做**的。在 Mac 上勾掉的待办会同步过来变成 completed，
+        // 它不该继续占着手机上的位置——那正是「我做完的事」该消失的地方。
+        // 已完成的仍然留在本地文件里（Mac 那边是折叠归档），只是不在这里显示。
+        val all = VoiceMemos.list(this).filter { !it.completed }
         if (all.isEmpty()) {
             val empty = Jv.card(this)
             empty.addView(
@@ -893,7 +897,12 @@ class JackVoiceActivity :
             },
         )
 
-        // 操作区：复制靠左、删除永远贴右（和历史卡片同一套规矩）。
+        // 操作区只有「复制」。
+        //
+        // **不提供删除**：云端是权威列表，手机删了下次同步会从云端拉回来
+        // （看着像「删不掉」）。真要销掉一条，回 Mac 上删——那边会留墓碑，
+        // 云端跟着没了，手机这边自然就消失了。
+        // 历史记录那边仍然有删除，因为那是本机录音，和待办不是一回事。
         val actions =
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -905,14 +914,6 @@ class JackVoiceActivity :
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("JackVoice", memo.text))
                 toast(getString(R.string.voice_memo_copied))
-            },
-        )
-        actions.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        actions.addView(
-            iconText(getString(R.string.voice_memo_delete)) {
-                VoiceMemos.delete(this, memo.id)
-                toast(getString(R.string.voice_memo_deleted))
-                select(Tab.Memos)
             },
         )
         card.addView(actions)
