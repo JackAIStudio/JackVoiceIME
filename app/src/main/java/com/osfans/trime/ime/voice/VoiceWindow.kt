@@ -105,6 +105,20 @@ class VoiceWindow(di: DI) :
         view.toolbar.onBrandTap = {
             AppUtils.launchMainActivity(context)
         }
+        view.toolbar.onBrandDoubleTap = {
+            view.quickPhraseOverlay.show(QuickPhrases.list(context))
+        }
+        view.quickPhraseOverlay.onPick = { phrase ->
+            view.quickPhraseOverlay.hide()
+            service.commitQuickPhraseDirect(phrase.content)
+        }
+        view.quickPhraseOverlay.onManageTap = {
+            view.quickPhraseOverlay.hide()
+            AppUtils.launchQuickPhrases(context)
+        }
+        view.quickPhraseOverlay.onCloseTap = {
+            view.quickPhraseOverlay.hide()
+        }
         // 顶栏最右一格「收起键盘」。语音面板和打字键盘各有一份顶栏，
         // 两边的回调都要接上——只在 KeyboardWindow 里接的话，语音面板上这颗键点了没反应。
         view.toolbar.onHideTap = { service.requestHideSelf(0) }
@@ -149,6 +163,7 @@ class VoiceWindow(di: DI) :
         LocalModelManager.removeListener(localModelListener)
         noticeJob?.cancel()
         panel?.setLevel(0f)
+        panel?.quickPhraseOverlay?.hide()
     }
 
     /** 外观模式或主题配色变了：面板里的自定义颜色当场重取，不重建视图。 */

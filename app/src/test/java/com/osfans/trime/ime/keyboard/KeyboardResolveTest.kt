@@ -6,6 +6,7 @@
 
 package com.osfans.trime.ime.keyboard
 
+import com.osfans.trime.data.theme.model.KeyActionToken
 import io.kotest.core.spec.style.BehaviorSpec
 import io.kotest.matchers.shouldBe
 
@@ -17,6 +18,16 @@ import io.kotest.matchers.shouldBe
  */
 class KeyboardResolveTest :
     BehaviorSpec({
+        Given("popup menus containing both commands and symbols") {
+            Then("named actions and non-literal keys keep their original dispatch") {
+                popupToken("Settings", "：") shouldBe KeyActionToken.Plain("Settings")
+                popupToken("TrimeWiki", "") shouldBe KeyActionToken.Plain("TrimeWiki")
+                popupToken(":", "") shouldBe KeyActionToken.Plain(":")
+                popupToken(":", "：") shouldBe KeyActionToken.Inline(commit = ":", label = ":")
+                popupToken("^^", "^") shouldBe KeyActionToken.Inline(commit = "^^", label = "^^")
+            }
+        }
+
         Given("a positive-wins resolver with a doubling unit") {
             val unit: (Int) -> Int = { it * 2 }
 

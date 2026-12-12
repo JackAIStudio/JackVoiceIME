@@ -50,6 +50,14 @@ object AppUtils {
         }
     }
 
+    /** 从键盘常用短语面板点「管理 / 去词典添加」时，直达主界面「词典 → 短语」。 */
+    fun launchQuickPhrases(context: Context) {
+        context.startActivity<com.osfans.trime.ui.jackvoice.JackVoiceActivity> {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(com.osfans.trime.ui.jackvoice.JackVoiceActivity.EXTRA_OPEN_PHRASES, true)
+        }
+    }
+
     private fun launchMainToDest(
         context: Context,
         route: NavigationRoute,

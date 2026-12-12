@@ -19,6 +19,7 @@ import com.osfans.trime.data.theme.ThemeScope
 import com.osfans.trime.ime.core.AutoScaleTextView
 import com.osfans.trime.ime.keyboard.KeyboardWindow
 import com.osfans.trime.ime.keyboard.isIconFont
+import com.osfans.trime.ime.keyboard.isPopupSymbol
 import com.osfans.trime.ime.keyboard.toIconName
 import splitties.dimensions.dp
 import splitties.views.dsl.core.Ui
@@ -193,7 +194,7 @@ class PopupKeyboardUi(
 
     private val keyUis = labels.map { label ->
         val displayLabel =
-            if (label.length == 1 && label[0].code < 128) {
+            if (label.isPopupSymbol || (label.length == 1 && label[0].code < 128)) {
                 label
             } else {
                 theme.resolveAction(label).getLabel(KeyboardWindow.currentKeyboard).let {

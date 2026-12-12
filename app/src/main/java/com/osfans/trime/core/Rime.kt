@@ -52,6 +52,10 @@ class Rime :
     override var compositionCached = CompositionProto()
         private set
 
+    @Volatile
+    override var inlinePreeditCached: String = ""
+        private set
+
     override var hasMenu: Boolean = false
         private set
 
@@ -255,6 +259,15 @@ class Rime :
 
     override suspend fun commitComposition(): Boolean = withRimeContext { commitRimeComposition().also { if (it) emitResponse() } }
 
+    override suspend fun commitRawInput() = withRimeContext {
+        if (!getRimeStatus().isComposing) return@withRimeContext
+        // 朙月拼音的 express_editor 用 Return 保留已选片段和其余原始按键。
+        // 整串 getRimeRawInput() 会把「你hao」还原成 nihao。这里也不能走
+        // processKeyInner 的事件转发，点候选栏 ✕ 不应触发应用的发送或搜索。
+        processRimeKey(RimeKeyMapping.RimeKey_Return, 0)
+        emitResponse()
+    }
+
     override suspend fun clearComposition() = withRimeContext {
         clearRimeComposition()
         emitResponse()
@@ -365,6 +378,7 @@ class Rime :
         } else {
             composition
         }
+        inlinePreeditCached = inlinePreedit
         handleRimeMessage(5, arrayOf(inlinePreedit))
         handleRimeMessage(6, arrayOf(composition))
     }

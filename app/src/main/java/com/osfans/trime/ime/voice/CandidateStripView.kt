@@ -7,6 +7,7 @@ package com.osfans.trime.ime.voice
 
 import android.content.Context
 import android.graphics.Typeface
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.widget.HorizontalScrollView
@@ -91,6 +92,8 @@ class CandidateStripView(
         includeFontPadding = false
         gravity = Gravity.CENTER
         maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        maxWidth = dp(MAX_ITEM_WIDTH_DP)
         setPadding(dp(9), dp(5), dp(9), dp(5))
         if (highlighted) {
             typeface = Typeface.DEFAULT_BOLD
@@ -121,4 +124,9 @@ class CandidateStripView(
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        /** 单条候选（如长网址或微信号）的最大展示宽，防止把整行其他候选挤出屏幕。 */
+        private const val MAX_ITEM_WIDTH_DP = 190
+    }
 }

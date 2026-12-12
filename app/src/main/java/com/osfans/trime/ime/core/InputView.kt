@@ -39,6 +39,7 @@ import com.osfans.trime.ime.keyboard.KeyboardPrefs.isLandscapeMode
 import com.osfans.trime.ime.keyboard.KeyboardWindow
 import com.osfans.trime.ime.popup.PopupDelegate
 import com.osfans.trime.ime.symbol.LiquidWindow
+import com.osfans.trime.ime.voice.CandidateMergeResult
 import com.osfans.trime.ime.voice.ComposingBarView
 import com.osfans.trime.ime.voice.VoicePanelView
 import com.osfans.trime.ime.voice.VoicePrefs
@@ -458,14 +459,14 @@ class InputView(
 
     private val locationInWindow = IntArray(2)
 
-    /** 英文补全候选（词表给的，不走 Rime）。 */
+    /** 英文补全候选（词表 + 常用短语合并结果，不走 Rime）。 */
     fun showEnglishSuggestions(
         word: String,
-        items: List<String>,
+        merged: CandidateMergeResult,
     ) {
         englishSuggestionsShown = true
         composingBar.setComposingText(word)
-        keyboardWindow.showEnglishCandidates(items)
+        keyboardWindow.showEnglishCandidates(merged)
     }
 
     /**

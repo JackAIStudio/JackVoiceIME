@@ -18,6 +18,9 @@ interface RimeApi {
 
     val compositionCached: CompositionProto
 
+    /** 行内预编辑模式（COMPOSING_TEXT）下最新的原始拼写串，先于候选列表同步更新。 */
+    val inlinePreeditCached: String get() = ""
+
     val hasMenu: Boolean
 
     val paging: Boolean
@@ -69,6 +72,9 @@ interface RimeApi {
     suspend fun currentSchema(): RimeSchema
 
     suspend fun commitComposition(): Boolean
+
+    /** 保留已选字和剩余拼写。没有组合时不做任何操作，也不向输入框发送回车。 */
+    suspend fun commitRawInput()
 
     suspend fun clearComposition()
 

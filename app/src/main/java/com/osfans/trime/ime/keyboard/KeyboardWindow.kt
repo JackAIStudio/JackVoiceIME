@@ -40,8 +40,14 @@ import com.osfans.trime.ime.emoji.EmojiUsage
 import com.osfans.trime.ime.emoji.EmojiVariantPopup
 import com.osfans.trime.ime.keyboard.KeyboardPrefs.isLandscapeMode
 import com.osfans.trime.ime.popup.PopupDelegate
+import com.osfans.trime.ime.voice.CandidateBarMode
+import com.osfans.trime.ime.voice.CandidateMergeResult
 import com.osfans.trime.ime.voice.CandidatePages
 import com.osfans.trime.ime.voice.CandidatePanelView
+import com.osfans.trime.ime.voice.MergedCandidate
+import com.osfans.trime.ime.voice.QuickPhraseMatcher
+import com.osfans.trime.ime.voice.QuickPhraseOverlayView
+import com.osfans.trime.ime.voice.QuickPhrases
 import com.osfans.trime.ime.voice.VoicePrefs
 import com.osfans.trime.ime.voice.VoiceSession
 import com.osfans.trime.ime.voice.VoiceState
@@ -109,9 +115,20 @@ class KeyboardWindow(di: DI) :
     /** 按键区（含左右留白），整页候选面板叠在它上面。 */
     private lateinit var keyArea: FrameLayout
     private lateinit var candidatePanel: CandidatePanelView
+    private lateinit var quickPhraseOverlay: QuickPhraseOverlayView
+    private lateinit var keyboardContent: LinearLayout
     private lateinit var trackpadHint: TextView
     private var trackpadVisible = false
     private var lastCandidates: Array<CandidateProto> = emptyArray()
+
+    /** 当前候选条/面板首页的统一映射（区分 Rime 候选、英文补全与常用短语）。 */
+    private var mergedCandidates: List<MergedCandidate> = emptyList()
+
+    /** 本轮候选里插在 Rime 候选之间的常用短语条数，用来把展开面板后续页下标换算回 Rime 全局下标。 */
+    private var insertedPhraseCount = 0
+
+    /** 本轮 Rime 首包给回来的原始候选条数（不含常用短语），作为展开分页的起点 offset。 */
+    private var rimeLoadedCount = 0
 
     /** 当前候选条是英文补全给的（不是 Rime 的中文候选）。 */
     private var englishMode = false
@@ -260,17 +277,16 @@ class KeyboardWindow(di: DI) :
                     VoicePrefs.setLastTab(context, VoiceTab.English)
                 }
                 bar.onBrandTap = { AppUtils.launchMainActivity(context) }
+                bar.onBrandDoubleTap = { showQuickPhraseOverlay() }
                 bar.onCandidatePick = { index -> pickCandidate(index) }
                 bar.onExpandTap = { toggleCandidatePanel() }
                 bar.onHideTap = { service.requestHideSelf(0) }
                 // 候选行里的红色波形：听写在后台跑着时，从这里回语音面板停下来说完了。
                 bar.onVoiceFromComposing = { boardWindowManager.attachWindow(voiceWindow) }
-                // 候选行里的「拼/EN」：英文候选常驻，没有这一格就切不回中文。
-                bar.onLanguageSwitchTap = { switchLanguage() }
+                // 拼音保留原始拼写，英文只收起候选，emoji 清搜索词或退出。
+                bar.onDismissComposing = { dismissComposing() }
                 // 长按 emoji 弹肤色 / 性别变体。中文候选没有变体，这里直接不响应。
                 bar.onCandidateLongPick = { index, anchor -> showEmojiVariants(index, anchor) }
-                // 候选行那颗 ✕：一次清掉 emoji 搜索词（只清搜索词，不动输入框里的正文）
-                bar.onClearQuery = { clearEmojiQuery() }
             }
 
         attachKeyboard(evalKeyboard(".default"))
@@ -332,44 +348,91 @@ class KeyboardWindow(di: DI) :
 
         // 顶栏放在键盘自己的布局里，而不是塞到 InputView 的顶栏槽位——
         // 后者会和 preedit 争高度，实测会把工具条顶出窗口上沿切掉一截。
-        return LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
+        keyboardContent =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(
+                    View(context),
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        toolbarTopMarginPx,
+                    ),
+                )
+                addView(
+                    toolbar,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        toolbarHeightPx,
+                    ),
+                )
+                addView(
+                    View(context),
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        context.dp(TOOLBAR_GAP_DP),
+                    ),
+                )
+                addView(
+                    keyArea,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+                addView(
+                    View(context),
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        context.dp(BOTTOM_GAP_DP),
+                    ),
+                )
+            }
+
+        quickPhraseOverlay =
+            QuickPhraseOverlayView(context).apply {
+                onPick = { phrase ->
+                    hide()
+                    service.commitQuickPhraseDirect(phrase.content)
+                }
+                onManageTap = {
+                    hide()
+                    AppUtils.launchQuickPhrases(context)
+                }
+                onCloseTap = { hide() }
+            }
+
+        return FrameLayout(context).apply {
             addView(
-                View(context),
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    toolbarTopMarginPx,
+                keyboardContent,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
                 ),
             )
             addView(
-                toolbar,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    toolbarHeightPx,
-                ),
-            )
-            addView(
-                View(context),
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    context.dp(TOOLBAR_GAP_DP),
-                ),
-            )
-            addView(
-                keyArea,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-            addView(
-                View(context),
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    context.dp(BOTTOM_GAP_DP),
+                quickPhraseOverlay,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    currentTotalHeightPx(),
                 ),
             )
         }
+    }
+
+    /** 整块键盘窗口的总高（px），与 [reportHeight] 严格一致，防止覆盖层把窗口撑高。 */
+    private fun currentTotalHeightPx(): Int =
+        toolbarTopMarginPx +
+            toolbarHeightPx +
+            context.dp(TOOLBAR_GAP_DP) +
+            currentKeyboardHeightPx() +
+            context.dp(BOTTOM_GAP_DP)
+
+    private fun showQuickPhraseOverlay() {
+        if (!::quickPhraseOverlay.isInitialized) return
+        val h = if (::keyboardContent.isInitialized && keyboardContent.height > 0) keyboardContent.height else currentTotalHeightPx()
+        quickPhraseOverlay.layoutParams =
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, h)
+        quickPhraseOverlay.show(QuickPhrases.list(context))
     }
 
     /** 当前键面的按键区高度（px）。面板要盖住按键区，用的就是它。 */
@@ -645,6 +708,7 @@ class KeyboardWindow(di: DI) :
         currentKeyboardView?.invalidateAllKeys()
         if (::toolbar.isInitialized) toolbar.refreshColors()
         if (::candidatePanel.isInitialized) candidatePanel.refreshColors()
+        if (::quickPhraseOverlay.isInitialized) quickPhraseOverlay.refreshColors()
         if (::trackpadHint.isInitialized) {
             trackpadHint.setTextColor(JvColors.trackpadHintText)
             trackpadHint.background =
@@ -664,6 +728,7 @@ class KeyboardWindow(di: DI) :
         // 会跟着旧 editor 一起消失，把长度作废就够了。
         if (emojiMode.enabled) exitEmojiMode(clearComposingInEditor = false)
         emojiComposing.onEditorChanged()
+        if (::quickPhraseOverlay.isInitialized) quickPhraseOverlay.hide()
 
         // 英文候选是词表给的，Rime 重新聚焦时不会自己冒候选；如果当前已经是英文模式，
         // 别把顶栏收成品牌——等 updateEnglishSuggestions 刷新，否则切键盘时顶栏会闪一下。
@@ -751,18 +816,26 @@ class KeyboardWindow(di: DI) :
         toolbar.setActive(if (english) VoiceTab.English else VoiceTab.Pinyin)
     }
 
-    /** 点候选：英文补全按词表提交，中文交给 Rime。候选条与展开面板共用这一条。 */
+    /** 点候选：常用短语直接提交原文，英文补全按词干替换，中文交给 Rime。候选条与展开面板共用这一条。 */
     private fun pickCandidate(index: Int) {
-        // 面板可能已经 append 过 Rime 后续的候选，那部分不在 lastCandidates 里；
-        // 中文选词靠的是全局下标，不看这段文本，所以取不到文本也要继续往下走。
-        val picked = lastCandidates.getOrNull(index)?.text
         when {
             // emoji 候选不走 Rime，也不走英文那条「删词干提交整词」——它替换的是搜索时打的那串字母
-            emojiMode.enabled -> picked?.let { pickEmoji(it) }
+            emojiMode.enabled -> lastCandidates.getOrNull(index)?.text?.let { pickEmoji(it) }
 
-            englishMode -> picked?.let { service.commitEnglishSuggestion(it) }
+            englishMode -> mergedCandidates.getOrNull(index)?.let { service.commitEnglishSuggestion(it.commitText) }
 
-            else -> rime.launchOnReady { it.selectCandidate(index, global = true) }
+            else -> {
+                val entry = mergedCandidates.getOrNull(index)
+                if (entry != null && entry.isPhrase) {
+                    clearCandidates()
+                    service.commitQuickPhraseFromPinyin(entry.commitText)
+                } else {
+                    val rimeIndex = entry?.rimeIndex ?: (index - insertedPhraseCount)
+                    if (rimeIndex >= 0) {
+                        rime.launchOnReady { it.selectCandidate(rimeIndex, global = true) }
+                    }
+                }
+            }
         }
     }
 
@@ -785,13 +858,17 @@ class KeyboardWindow(di: DI) :
     // 组合中：拼写单独一行浮在键盘上方（ComposingBarView），候选占顶栏那一行
     // （VoiceToolbarView 的 composingRow）。这里只负责记住候选、以及 ⌄ 展开整页。
 
-    /** 英文候选：词表补全出来的，和 Rime 没关系，别被 Rime 的空候选顶掉。 */
-    fun showEnglishCandidates(items: List<String>) {
-        if (items.isEmpty() || !::toolbar.isInitialized) return
+    /** 英文候选：词表 + 常用短语合并出来的，和 Rime 没关系，别被 Rime 的空候选顶掉。 */
+    fun showEnglishCandidates(merged: CandidateMergeResult) {
+        if (merged.items.isEmpty() || !::toolbar.isInitialized) return
         if (emojiMode.enabled) return
         englishMode = true
-        lastCandidates = items.map { CandidateProto(it, "", "") }.toTypedArray()
-        toolbar.updateCandidates(lastCandidates, 0)
+        mergedCandidates = merged.items
+        insertedPhraseCount = merged.insertedPhraseCount
+        rimeLoadedCount = 0
+        lastCandidates = merged.toProtos()
+        toolbar.setCandidateBarMode(CandidateBarMode.English)
+        toolbar.updateCandidates(lastCandidates, merged.highlighted)
         toolbar.setComposing(true)
         if (candidatesExpanded && ::candidatePanel.isInitialized) {
             candidatePanel.show(lastCandidates)
@@ -821,7 +898,10 @@ class KeyboardWindow(di: DI) :
         if (!::toolbar.isInitialized) return
         emojiMode.enter()
         englishMode = false
-        if (::toolbar.isInitialized) toolbar.setEmojiCandidateMode(true)
+        mergedCandidates = emptyList()
+        insertedPhraseCount = 0
+        rimeLoadedCount = 0
+        if (::toolbar.isInitialized) toolbar.setCandidateBarMode(CandidateBarMode.Emoji)
         // 中文正在拼的那串由 EmojiMode 提交掉，候选条交给 emoji
         refreshEmojiCandidates()
         syncEmojiKeyState()
@@ -832,19 +912,18 @@ class KeyboardWindow(di: DI) :
      *
      * @param clearComposingInEditor 要不要顺手把输入框里那串搜索词删掉。
      *   **用户主动关掉 emoji 模式时**要（否则那串字母就成了正文留在那儿）；
-     *   **换输入框时不要**——那一刻 currentInputConnection 已经指向新输入框，
-     *   按旧长度删会删到新输入框的正文，而旧 editor 里那截组合文本会跟着旧 editor
-     *   一起消失，根本不用我们管。
+     *   换输入框时 currentInputConnection 已经指向新输入框，只需重置内部记录。
      */
     private fun exitEmojiMode(clearComposingInEditor: Boolean = true) {
-        if (clearComposingInEditor) {
-            // 顺序不能反：必须**先**收（那时 query 还没清空），再让 emojiMode 退出。
-            syncEmojiComposing()
-        }
+        // 先清搜索词，再把空查询同步到原输入框。
         emojiMode.exit()
+        if (clearComposingInEditor) syncEmojiComposing()
         emojiComposing.onEditorChanged()
         emojiVariants.dismiss()
-        if (::toolbar.isInitialized) toolbar.setEmojiCandidateMode(false)
+        if (::toolbar.isInitialized) {
+            val isAscii = rime.run { statusCached }.isAsciiMode
+            toolbar.setCandidateBarMode(if (isAscii) CandidateBarMode.English else CandidateBarMode.Pinyin)
+        }
         clearCandidates()
         syncEmojiKeyState()
         // 回到中文时 Rime 组合已经清空，候选等下一次输入自己会回来；
@@ -952,16 +1031,8 @@ class KeyboardWindow(di: DI) :
                 is EmojiComposing.Action.Set -> ic.setComposingText(action.text, 1)
 
                 is EmojiComposing.Action.Clear -> {
-                    // 先把那串字母删掉，再结束组合。
-                    //
-                    // 只调 finishComposingText() 的话，组合态结束、文字留下，
-                    // 输入框里就会永远躺着一串 `pisa` —— 这正是「✕ 点了没反应」的真相。
-                    //
-                    // 但 deleteSurroundingText 不是所有输入框都认：短信这类 App 会
-                    // 直接忽略输入法发来的删除（实测残留就是这么来的）。所以补一条
-                    // 退路——用**空串**把组合态覆盖掉再收，让输入框自己把这段抹了。
-                    // 两条都走一遍，认哪条都行，都不认也不会把用户正文删掉。
-                    ic.deleteSurroundingText(action.count, 0)
+                    // 只替换搜索词所在的组合区。deleteSurroundingText 会跳过组合区，
+                    // 按搜索词长度向前删会把用户原有的正文一起删掉。
                     ic.setComposingText("", 1)
                     ic.finishComposingText()
                 }
@@ -1041,17 +1112,7 @@ class KeyboardWindow(di: DI) :
         return true
     }
 
-    /**
-     * 点了一个 emoji：把它插到光标处。
-     *
-     * 关键点：**搜索时打的那串字母从来没有进过输入框**。
-     * 字母在 `onKey` 里就被 emoji 模式吃掉了（见 [handleEmojiChar]），
-     * 输入框里只有用户原本的正文。所以这里**不能** deleteSurroundingText——
-     * 那删掉的是用户自己的字，不是我们打的搜索词。
-     *
-     * 中文模式下倒是要先把 Rime 里挂着的组合收掉（进 emoji 模式时已经提交了，
-     * 这里是兜底，防止中途又有组合冒出来）。
-     */
+    /** 点选表情后就地替换搜索词，没有搜索词时直接插入。 */
     private fun pickEmoji(emoji: String) {
         val ic = service.currentInputConnection ?: return
         EmojiUsage.record(emoji)
@@ -1068,9 +1129,7 @@ class KeyboardWindow(di: DI) :
         } finally {
             ic.endBatchEdit()
         }
-        // commitText 已经把那段组合就地替换掉了，输入框里不再有搜索词。
-        // 这里**必须**把长度清零：否则下一次清空会按旧长度 deleteSurroundingText，
-        // 删到的是 emoji 前面用户自己的正文。
+        // commitText 已经替换了组合区，下一次清空不再操作输入框。
         emojiComposing.reset()
 
         // 提交后候选条回到「最近」那一屏，方便连续发几个
@@ -1105,27 +1164,55 @@ class KeyboardWindow(di: DI) :
     /** 不管候选是 Rime 的中文还是词表给的英文，一律清掉，顶栏交还「品牌 + 胶囊」。 */
     private fun clearCandidates() {
         englishMode = false
+        mergedCandidates = emptyList()
+        insertedPhraseCount = 0
+        rimeLoadedCount = 0
         lastCandidates = emptyArray()
         setComposingToolbar(false)
         collapseCandidatePanel()
+        if (::quickPhraseOverlay.isInitialized) quickPhraseOverlay.hide()
     }
 
     override fun onCandidateListUpdate(data: Candidates.Bulk) {
         // emoji 模式下 Rime 的候选不该露头（进模式时组合已经提交掉了）
         if (englishMode || emojiMode.enabled) return
         candidateTotal = data.total
-        if (data.candidates.isEmpty()) {
+        val preedit =
+            rime.run { inlinePreeditCached }
+                .ifEmpty { rime.run { compositionCached }.preedit.orEmpty() }
+        val isAscii = rime.run { statusCached }.isAsciiMode
+        val phrases =
+            if (preedit.isNotEmpty() && !isAscii) {
+                QuickPhrases.match(context, preedit)
+            } else {
+                emptyList()
+            }
+        val merged =
+            QuickPhraseMatcher.mergeWithPinyin(
+                rimeCandidates = data.candidates,
+                rimeHighlighted = data.highlighted,
+                phrases = phrases,
+                rawPreedit = if (!isAscii) preedit else "",
+            )
+        if (merged.items.isEmpty()) {
+            mergedCandidates = emptyList()
+            insertedPhraseCount = 0
+            rimeLoadedCount = 0
             lastCandidates = emptyArray()
             setComposingToolbar(false)
             collapseCandidatePanel()
         } else {
-            lastCandidates = data.candidates
+            mergedCandidates = merged.items
+            insertedPhraseCount = merged.insertedPhraseCount
+            rimeLoadedCount = data.candidates.size
+            lastCandidates = merged.toProtos()
             if (::toolbar.isInitialized) {
-                toolbar.updateCandidates(data.candidates, data.highlighted)
+                toolbar.setCandidateBarMode(CandidateBarMode.Pinyin)
+                toolbar.updateCandidates(lastCandidates, merged.highlighted)
                 setComposingToolbar(true)
             }
             if (candidatesExpanded && ::candidatePanel.isInitialized) {
-                candidatePanel.show(data.candidates)
+                candidatePanel.show(lastCandidates)
                 restartCandidatePages()
             }
         }
@@ -1190,7 +1277,7 @@ class KeyboardWindow(di: DI) :
         panelSource = null
         // 在飞的分页请求作废：回来时会发现 token 对不上
         candidatePagesToken++
-        candidatePages.reset(lastCandidates.size, exhausted = true)
+        candidatePages.reset(rimeLoadedCount, exhausted = true)
         // emoji 的分页游标也一起收掉：下次展开从第一页重新铺
         emojiPager.clear()
         if (::toolbar.isInitialized) toolbar.setExpanded(false)
@@ -1211,7 +1298,7 @@ class KeyboardWindow(di: DI) :
     private fun restartCandidatePages() {
         candidatePagesToken++
         candidatePages.reset(
-            loaded = lastCandidates.size,
+            loaded = rimeLoadedCount,
             exhausted = englishMode || candidateTotal >= 0,
         )
         if (::candidatePanel.isInitialized) candidatePanel.setLoadingMore(false)
@@ -1287,6 +1374,8 @@ class KeyboardWindow(di: DI) :
     }
 
     override fun onRimeSchemaUpdated(schema: SchemaItem) {
+        // 首次部署的方案通知可能晚于打开符号页。等用户点「字母」再按新方案选布局。
+        if (currentKeyboardId == "symbols" || currentKeyboardId == "symbols2" || currentKeyboardId == "number") return
         switchKeyboard(".default")
     }
 
@@ -1333,6 +1422,7 @@ class KeyboardWindow(di: DI) :
 
     override fun onAttached() {
         syncToolbarActive()
+        currentKeyboardView?.invalidateAllKeys()
         // 从语音面板切回来时 ascii_mode 往往已经是对的，不会再发 OptionMessage；
         // 英文又没有 Rime 组合会自己冒候选，所以这里主动按光标前的词补一次，
         // 否则切回英文键盘后要等下一次按键候选才出来。
@@ -1349,23 +1439,45 @@ class KeyboardWindow(di: DI) :
         toolbar.setActive(if (english) VoiceTab.English else VoiceTab.Pinyin)
     }
 
-    /** 候选行里的语言小键：按当前 ascii_mode 切到另一种语言。 */
-    private fun switchLanguage() {
-        val toEnglish = !rime.run { statusCached }.isAsciiMode
-        clearCandidates()
-        service.switchInputLanguage(toEnglish)
-        toolbar.setActive(if (toEnglish) VoiceTab.English else VoiceTab.Pinyin)
-        VoicePrefs.setLastTab(context, if (toEnglish) VoiceTab.English else VoiceTab.Pinyin)
+    /**
+     * 候选行右侧退出/返回主控栏小键：
+     * - emoji 模式：有搜索词先清搜索词，已空则直接退出 emoji 模式回主控栏；
+     * - 英文模式：绝不删输入框已上屏正文，只收起候选条退回主控栏；
+     * - 拼音模式：按原始拼写上屏，收起候选条退回主控栏。
+     */
+    private fun dismissComposing() {
+        when {
+            emojiMode.enabled -> {
+                if (emojiMode.query.isNotEmpty()) {
+                    clearEmojiQuery()
+                } else {
+                    exitEmojiMode()
+                }
+            }
+
+            englishMode -> {
+                service.dismissEnglishSuggestions()
+            }
+
+            else -> {
+                clearCandidates()
+                service.commitPinyinSpelling()
+            }
+        }
     }
 
     override fun onDetached() {
         VoiceSession.removeListener(voiceSessionListener)
         currentKeyboardView?.onDetach()
         englishMode = false
+        mergedCandidates = emptyList()
+        insertedPhraseCount = 0
+        rimeLoadedCount = 0
         // 变体弹窗是独立的 PopupWindow，不跟着键盘一起隐藏——不主动收会浮在
         // 下一个应用上面。
         emojiVariants.dismiss()
         setComposingToolbar(false)
         collapseCandidatePanel()
+        if (::quickPhraseOverlay.isInitialized) quickPhraseOverlay.hide()
     }
 }

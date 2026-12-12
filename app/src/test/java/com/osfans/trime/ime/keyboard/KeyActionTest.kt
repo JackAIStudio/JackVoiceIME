@@ -56,7 +56,7 @@ class KeyActionTest :
                 then("the shift-lock mode is applied and the mask reported") {
                     val action = plain("Shift_L")
                     action.code shouldBe KeyEvent.KEYCODE_SHIFT_LEFT
-                    action.shiftLock shouldBe "ascii_long"
+                    action.shiftLock shouldBe "long"
                     action.modifierKeyOnMask shouldBe KeyEvent.META_SHIFT_ON
                 }
             }

@@ -48,6 +48,7 @@ class KeyView(
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
     }
+    private val symbolBounds = Rect()
     private val symbolPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
     }
@@ -98,7 +99,8 @@ class KeyView(
                     val triggerAction = PopupAction.TriggerAction(id)
                     popup.listener.onPopupAction(triggerAction)
                     triggerAction.outAction?.let { action ->
-                        keyboardActionListener.onAction(theme.resolveAction(action))
+                        val primary = key.getAction(KeyBehavior.CLICK)?.commit.orEmpty()
+                        keyboardActionListener.onAction(theme.resolveAction(popupToken(action, primary)))
                         dismissPopupPreview()
                     }
                     setPressedState(false)
@@ -258,7 +260,7 @@ class KeyView(
     }
 
     private fun showPopupKeyboard() {
-        val popupKeys = key.popup
+        val popupKeys = popupChoices(key.popup, key.getAction(KeyBehavior.CLICK)?.commit.orEmpty())
         if (popupKeys.isEmpty()) return
 
         popup.listener.onPopupAction(
@@ -269,7 +271,7 @@ class KeyView(
     private fun showPopupPreview(behavior: KeyBehavior = KeyBehavior.CLICK) {
         if (!keyboardView.popupOnKeyPress) return
         key.getPreviewText(behavior).takeIf { it.isNotEmpty() }?.let { previewText ->
-            val context = if (previewText.isIconFont) {
+            val context = if (previewText.isIconFont || previewText.isPopupSymbol) {
                 previewText
             } else {
                 String(Character.toChars(previewText.codePointAt(0)))
@@ -348,19 +350,32 @@ class KeyView(
         if (label.isIconFont) {
             drawIcon(canvas, label, textSize.toInt(), textColor, key.keyTextOffsetX, key.keyTextOffsetY)
         } else {
+            val literalSymbol = !key.click?.commit.isNullOrEmpty() && label.isPopupSymbol
             textPaint.apply {
                 color = textColor
                 this.textSize = textSize
+                textScaleX = 1f
+                textAlign = if (literalSymbol) Paint.Align.LEFT else Paint.Align.CENTER
                 typeface = theme.fonts.key
                 clearShadowLayer()
             }
 
-            val centerX = (width - paddingLeft - paddingRight) / 2f + paddingLeft
+            val faceWidth = width - paddingLeft - paddingRight
+            var x = faceWidth / 2f + paddingLeft
+            if (literalSymbol) {
+                // 全角标点的字面留白常常不对称。按可见笔画居中，给「——」「……」留出键内边距。
+                textPaint.getTextBounds(label, 0, label.length, symbolBounds)
+                val maxWidth = faceWidth * 0.8f
+                if (maxWidth > 0 && symbolBounds.width() > maxWidth) {
+                    textPaint.textScaleX = maxWidth / symbolBounds.width()
+                }
+                x -= symbolBounds.exactCenterX() * textPaint.textScaleX
+            }
             val centerY = (height - paddingTop - paddingBottom) / 2f + paddingTop
             val fontMetrics = textPaint.fontMetrics
             val adjustmentY = -(fontMetrics.ascent + fontMetrics.descent) / 2f
 
-            canvas.drawText(label, centerX + sp(key.keyTextOffsetX), centerY + adjustmentY + sp(key.keyTextOffsetY), textPaint)
+            canvas.drawText(label, x + sp(key.keyTextOffsetX), centerY + adjustmentY + sp(key.keyTextOffsetY), textPaint)
         }
     }
 

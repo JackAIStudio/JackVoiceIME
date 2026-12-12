@@ -7,6 +7,8 @@ package com.osfans.trime.data.theme
 
 import com.osfans.trime.data.theme.model.KeyActionToken
 import com.osfans.trime.data.theme.model.TextKeyboard
+import com.osfans.trime.ime.keyboard.popupChoices
+import com.osfans.trime.ime.keyboard.popupToken
 import io.kotest.core.spec.style.BehaviorSpec
 import io.kotest.matchers.maps.shouldContainKey
 import io.kotest.matchers.shouldBe
@@ -144,6 +146,78 @@ class ThemeGoldenTest :
 
                     // 语言切换只留在顶栏胶囊里
                     theme.presetKeys.getValue("Mode_switch").toggle shouldBe "ascii_mode"
+                }
+
+                Then("both symbol pages commit the displayed punctuation in Pinyin and English") {
+                    fun symbols(id: String, ascii: Boolean): List<String> =
+                        theme.presetKeyboards.getValue(id).keys.mapNotNull { key ->
+                            val action = if (ascii) key.ascii ?: key.click else key.click
+                            val token = action as? KeyActionToken.Inline ?: return@mapNotNull null
+                            val symbol = requireNotNull(token.commit)
+                            token.label shouldBe symbol
+                            theme.resolveAction(token).commit shouldBe symbol
+                            symbol
+                        }
+
+                    symbols("symbols", false) shouldBe "- / ： ； （ ） ￥ @ “ ” 。 ， 、 ？ ！ .".split(" ")
+                    symbols("symbols", true) shouldBe "- / : ; ( ) $ @ \" ' ... , _ ? ! .".split(" ")
+                    symbols("symbols2", false) shouldBe "【 】 ｛ ｝ # % ^ * + = _ —— \\ ｜ ～ 《 》 € & . …… ， ‘ ’ ？ ！".split(" ")
+                    symbols("symbols2", true) shouldBe "[ ] { } # % ^ * + = _ - \\ | ~ < > € & . ... , ` ' ? !".split(" ")
+                }
+
+                Then("the same bar key inserts exactly one character with the width of the current mode") {
+                    val key = theme.presetKeyboards.getValue("symbols2").keys.single {
+                        (it.click as? KeyActionToken.Inline)?.commit == "\uFF5C"
+                    }
+                    val pinyin = theme.resolveAction(requireNotNull(key.click)).commit
+                    val english = theme.resolveAction(requireNotNull(key.ascii)).commit
+                    "我${pinyin}爱你" shouldBe "我｜爱你"
+                    "我${english}爱你" shouldBe "我|爱你"
+                }
+
+                Then("English has every ASCII punctuation mark, including the backtick") {
+                    val punctuation = ('!'..'~').filterNot { it.isLetterOrDigit() }.map { it.toString() }
+                    val english = listOf("symbols", "symbols2").flatMap { id ->
+                        theme.presetKeyboards.getValue(id).keys.mapNotNull {
+                            ((it.ascii ?: it.click) as? KeyActionToken.Inline)?.commit
+                        }
+                    }
+                    (punctuation - english.toSet()) shouldBe emptyList()
+                }
+
+                Then("symbol alternatives commit literally and omit the active key in both languages") {
+                    val keys = listOf("symbols", "symbols2").flatMap { theme.presetKeyboards.getValue(it).keys }
+                    for (key in keys.filter { it.popup.isNotEmpty() }) {
+                        for (action in listOfNotNull(key.click, key.ascii)) {
+                            val primary = theme.resolveAction(action).commit
+                            val choices = popupChoices(key.popup, primary)
+                            choices.isNotEmpty() shouldBe true
+                            (primary in choices) shouldBe false
+                            for (value in choices) {
+                                theme.resolveAction(popupToken(value, primary)).commit shouldBe value
+                            }
+                        }
+                    }
+
+                    fun variants(symbol: String): List<String> {
+                        val key = keys.first { key ->
+                            listOfNotNull(key.click, key.ascii).any { (it as? KeyActionToken.Inline)?.commit == symbol }
+                        }
+                        return popupChoices(key.popup, symbol)
+                    }
+                    variants("：") shouldBe listOf(":")
+                    variants(":") shouldBe listOf("：")
+                    variants("（") shouldBe listOf("(")
+                    variants("￥").first() shouldBe "$"
+                    variants("｜").containsAll(listOf("·", "|")) shouldBe true
+                    variants("|").containsAll(listOf("·", "｜")) shouldBe true
+                    variants("\\").containsAll(listOf("、", "＼")) shouldBe true
+                    variants("^").first() shouldBe "^^"
+                    variants("——").first() shouldBe "—"
+                    variants("……").first() shouldBe "…"
+                    with(theme.style) {
+                        (popupWidth > 0 && popupHeight > 0 && popupKeyHeight > 0 && popupTextSize > 0f) shouldBe true
+                    }
                 }
 
                 Then("all 19 plain keyboards are decoded with their keys") {

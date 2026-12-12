@@ -48,7 +48,10 @@ object RimeDaemon {
 
     private val realRime by lazy { Rime() }
 
-    private val rimeImpl by lazy { object : RimeApi by realRime {} }
+    // 显式声明委托类，让增量编译跟踪 RimeApi 的新增方法。
+    private class SessionApi(delegate: RimeApi) : RimeApi by delegate
+
+    private val rimeImpl by lazy { SessionApi(realRime) }
 
     private val sessions = mutableMapOf<String, RimeSession>()
 

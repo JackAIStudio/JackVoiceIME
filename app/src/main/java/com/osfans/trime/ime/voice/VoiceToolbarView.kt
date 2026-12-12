@@ -12,7 +12,9 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.TouchDelegate
 import android.view.View
 import android.widget.FrameLayout
@@ -26,6 +28,14 @@ import com.osfans.trime.util.AppUtils
 
 /** 顶栏切换器里的几个位置。Hide 不是「语言」，只是收起键盘。 */
 enum class VoiceTab { Voice, Pinyin, English, Hide }
+
+/**
+ * 候选行右侧退出按钮的视觉形态：
+ * - [Pinyin]：保留原始拼写并回到主控栏（显示 ✕）
+ * - [English]：保留已上屏英文正文，只收起候选条回到主控栏（显示 ‹）
+ * - [Emoji]：清空 emoji 搜索词；搜索词已空时退出 emoji 模式回主控栏（显示 ✕）
+ */
+enum class CandidateBarMode { Pinyin, English, Emoji }
 
 /**
  * 键盘顶部的工具条：左边品牌，右边 `[🎙|拼|EN|⌄]` 切换胶囊。
@@ -47,8 +57,11 @@ class VoiceToolbarView(
     var onEnglishTap: (() -> Unit)? = null
     var onHideTap: (() -> Unit)? = null
 
-    /** 点左侧品牌字样：打开应用主页面（默认调用 AppUtils.launchMainActivity）。 */
+    /** 单击左侧品牌字样：打开应用主页面（默认调用 AppUtils.launchMainActivity）。 */
     var onBrandTap: (() -> Unit)? = null
+
+    /** 双击左侧品牌字样：在当前键盘/语音面板原地展开常用短语面板。 */
+    var onBrandDoubleTap: (() -> Unit)? = null
 
     /** 点候选词，参数是它在全量候选列表里的下标。 */
     var onCandidatePick: ((Int) -> Unit)? = null
@@ -59,11 +72,12 @@ class VoiceToolbarView(
     /** 长按候选：只有 emoji 用得到，弹肤色 / 性别变体。 */
     var onCandidateLongPick: ((index: Int, anchor: View) -> Unit)? = null
 
-    /** 点候选行里的 ✕：把已打的搜索词一次清掉。 */
-    var onClearQuery: (() -> Unit)? = null
-
-    /** 点候选行里的语言小键：切到另一种语言（中文 ↔ 英文）。 */
-    var onLanguageSwitchTap: (() -> Unit)? = null
+    /**
+     * 点候选行里的退出键（拼音/emoji 是 ✕，英文是 ‹）：
+     * 拼音保留原始拼写回主控栏；英文保留已输入正文、只收起候选回主控栏；
+     * emoji 有搜索词时清搜索词，已空时退出 emoji 模式回主控栏。
+     */
+    var onDismissComposing: (() -> Unit)? = null
 
     /** 点候选行里的红色波形：回语音面板（听写在后台跑着时）。 */
     var onVoiceFromComposing: (() -> Unit)? = null
@@ -81,14 +95,43 @@ class VoiceToolbarView(
                 setBackgroundResource(out.resourceId)
             }
             setPadding(dp(4), 0, dp(12), 0)
+            val detector =
+                GestureDetector(
+                    context,
+                    object : GestureDetector.SimpleOnGestureListener() {
+                        override fun onDown(e: MotionEvent): Boolean = true
+
+                        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                            InputFeedbackManager.keyPressVibrate(this@apply)
+                            onBrandTap?.invoke() ?: AppUtils.launchMainActivity(context)
+                            return true
+                        }
+
+                        override fun onDoubleTap(e: MotionEvent): Boolean {
+                            val handler = onBrandDoubleTap ?: return false
+                            InputFeedbackManager.keyPressVibrate(this@apply)
+                            handler.invoke()
+                            return true
+                        }
+                    },
+                )
+            setOnTouchListener { _, event ->
+                if (onBrandDoubleTap != null) {
+                    detector.onTouchEvent(event)
+                }
+                false
+            }
             setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
-                onBrandTap?.invoke() ?: AppUtils.launchMainActivity(context)
+                if (onBrandDoubleTap == null) {
+                    InputFeedbackManager.keyPressVibrate(this)
+                    onBrandTap?.invoke() ?: AppUtils.launchMainActivity(context)
+                }
             }
         }
 
     private val waveGlyph = WaveGlyphView(context)
     private val composingWaveGlyph = WaveGlyphView(context).apply { voiceState = VoiceState.Recording }
+    private val dismissGlyph = DismissComposingGlyphView(context)
     private val chevronGlyph = ChevronGlyphView(context)
     private val hideGlyph = HideKeyboardGlyphView(context)
 
@@ -148,23 +191,24 @@ class VoiceToolbarView(
         }
 
     /**
-     * 候选行里的语言切换小键（显示**目标**语言）：
-     * 中文候选时显示「EN」，英文候选时显示「拼」。
+     * 候选行里的退出 / 返回主控栏小键：
+     * - 拼音 / emoji 显示 ✕（保留原始拼写或清空表情搜索词）；
+     * - 英文显示 ‹（仅收起英文候选回到「品牌 + 胶囊」，绝不删输入框里的正文）。
      *
-     * 候选一出现就把整行顶栏占满了，「拼/EN」胶囊也跟着收起来了——英文候选
-     * 几乎常驻，用户想切回中文时会发现没有按钮可点，点到的反而是候选词。
-     * 所以在候选行里留这一格，输入中也能随时切换。
+     * 顶栏被候选条接管时，品牌与 `[🎙|拼|EN|⌄]` 胶囊整行都被盖住了；
+     * 留这一格就能随时一键退回主控栏去点语音、切语言或收起键盘。
      */
-    private val langSwitch =
-        TextView(context).apply {
-            gravity = Gravity.CENTER
-            setTextColor(JvColors.textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+    private val dismissButton =
+        FrameLayout(context).apply {
             isClickable = true
             setOnClickListener {
                 InputFeedbackManager.keyPressVibrate(this)
-                onLanguageSwitchTap?.invoke()
+                onDismissComposing?.invoke()
             }
+            addView(
+                dismissGlyph,
+                LayoutParams(dp(18), dp(18)).apply { gravity = Gravity.CENTER },
+            )
         }
 
     /**
@@ -187,29 +231,6 @@ class VoiceToolbarView(
                 LayoutParams(dp(20), dp(20)).apply { gravity = Gravity.CENTER },
             )
         }
-
-    /**
-     * 候选行里的 ✕：清空 emoji 搜索词。
-     *
-     * 没有它的时候，打错了只能一个字一个字退格——搜索词长到十几个字母时非常烦。
-     * 只在 emoji 模式下显示（`emojiCustomMode`），别的时候这一格不占地方。
-     */
-    private val clearQuery =
-        TextView(context).apply {
-            text = "✕"
-            gravity = Gravity.CENTER
-            setTextColor(JvColors.textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            isClickable = true
-            visibility = View.GONE
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
-                onClearQuery?.invoke()
-            }
-        }
-
-    /** 当前候选行是不是 emoji 来源：决定 ✕ 要不要露出来。 */
-    private var emojiCustomMode = false
 
     private val composingRow =
         LinearLayout(context).apply {
@@ -235,12 +256,8 @@ class VoiceToolbarView(
                 LinearLayout.LayoutParams(dp(40), LinearLayout.LayoutParams.MATCH_PARENT),
             )
             addView(
-                clearQuery,
-                LinearLayout.LayoutParams(dp(34), LinearLayout.LayoutParams.MATCH_PARENT),
-            )
-            addView(
-                langSwitch,
-                LinearLayout.LayoutParams(dp(48), LinearLayout.LayoutParams.MATCH_PARENT),
+                dismissButton,
+                LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.MATCH_PARENT),
             )
             addView(
                 expandButton,
@@ -321,15 +338,10 @@ class VoiceToolbarView(
         post { updateHideTouchDelegate() }
     }
 
-    /**
-     * 候选行进入 / 离开 emoji 来源。
-     *
-     * 只有 emoji 模式才需要 ✕ 和「没找到」提示，中文/英文候选不该出现这两个东西。
-     */
-    fun setEmojiCandidateMode(emoji: Boolean) {
-        emojiCustomMode = emoji
-        clearQuery.visibility = if (emoji) View.VISIBLE else View.GONE
-        if (!emoji) emojiHint.visibility = View.GONE
+    /** 切换候选来源：拼音 / emoji 显示 ✕，英文显示 ‹，并清掉非 emoji 时的占位提示。 */
+    fun setCandidateBarMode(mode: CandidateBarMode) {
+        dismissGlyph.backArrow = (mode == CandidateBarMode.English)
+        if (mode != CandidateBarMode.Emoji) emojiHint.visibility = View.GONE
     }
 
     fun updateCandidates(
@@ -373,19 +385,16 @@ class VoiceToolbarView(
                 if (on) JvColors.text else JvColors.textSecondary,
             )
         }
-        // 候选行的小键显示「要切过去的语言」，别显示当前语言——中文时显示 EN。
-        langSwitch.text = if (tab == VoiceTab.English) "拼" else "EN"
     }
 
     /** 外观模式切换后重新取一遍色，不重建控件。 */
     fun refreshColors() {
         brand.setTextColor(JvColors.text)
         switcher.background = rounded(JvColors.keyBg, dp(18))
-        langSwitch.setTextColor(JvColors.textSecondary)
         setActive(activeTab)
         candidates.refreshColors()
         emojiHint.setTextColor(JvColors.textSecondary)
-        clearQuery.setTextColor(JvColors.textSecondary)
+        dismissGlyph.refreshColors()
         chevronGlyph.refreshColors()
         hideGlyph.refreshColors()
         waveGlyph.refreshColors()
@@ -492,6 +501,55 @@ class WaveGlyphView(
     }
 
     private fun dp(value: Float): Float = value * resources.displayMetrics.density
+}
+
+/** 候选行右侧退出/返回主控栏图标：拼音/emoji 画 ✕，英文画轻量左箭头 ‹，与展开箭头同粗同色。 */
+class DismissComposingGlyphView(
+    context: Context,
+) : View(context) {
+    var backArrow: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
+    private val paint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = JvColors.textSecondary
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+    private val path = Path()
+
+    fun refreshColors() {
+        paint.color = JvColors.textSecondary
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        paint.strokeWidth = w * 0.09f
+        if (backArrow) {
+            val halfW = w * 0.16f
+            val halfH = h * 0.28f
+            path.reset()
+            path.moveTo(w / 2 + halfW, h / 2 - halfH)
+            path.lineTo(w / 2 - halfW, h / 2)
+            path.lineTo(w / 2 + halfW, h / 2 + halfH)
+            canvas.drawPath(path, paint)
+        } else {
+            val r = minOf(w, h) * 0.25f
+            val cx = w / 2f
+            val cy = h / 2f
+            canvas.drawLine(cx - r, cy - r, cx + r, cy + r, paint)
+            canvas.drawLine(cx + r, cy - r, cx - r, cy + r, paint)
+        }
+    }
 }
 
 /** 候选展开箭头：画出来的，几何中心对齐，不用 font 里的 `⌄`（那个会偏下）。 */

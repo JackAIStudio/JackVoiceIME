@@ -6,6 +6,7 @@
 package com.osfans.trime.ime.voice
 
 import android.content.Context
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -168,6 +169,7 @@ class CandidatePanelView(
                 TextView(context).apply {
                     gravity = Gravity.CENTER
                     maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                     includeFontPadding = false
                     isClickable = true
                     layoutParams =
@@ -181,6 +183,9 @@ class CandidatePanelView(
                 text.setText(R.string.candidate_loading_more)
                 text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 text.setPadding(0, dp(8), 0, dp(10))
+            } else {
+                val side = dp(if (emojiGrid) 2 else 8)
+                text.setPadding(side, 0, side, 0)
             }
             return Holder(text)
         }

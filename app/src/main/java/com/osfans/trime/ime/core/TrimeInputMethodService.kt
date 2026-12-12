@@ -26,6 +26,7 @@ import android.view.WindowManager
 import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
 import android.widget.FrameLayout
@@ -51,6 +52,8 @@ import com.osfans.trime.data.theme.ThemeScope
 import com.osfans.trime.ime.composition.CandidatesView
 import com.osfans.trime.ime.keyboard.InputFeedbackManager
 import com.osfans.trime.ime.voice.EnglishCompleter
+import com.osfans.trime.ime.voice.QuickPhraseMatcher
+import com.osfans.trime.ime.voice.QuickPhrases
 import com.osfans.trime.ime.voice.VoiceResidentService
 import com.osfans.trime.ime.voice.VoiceSession
 import com.osfans.trime.receiver.RimeIntentReceiver
@@ -124,6 +127,16 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
      */
     private var justCommittedEnglishWord: String? = null
     private var justCommittedEnglishAt = 0L
+
+    /** 英文候选行点 ‹ 手动收起时的光标前词干：词干不变就保持收起，继续打字/退格/移光标自动恢复。 */
+    private var dismissedEnglishWord: String? = null
+
+    /** 部分定制搜索框（如全局搜索）发键后不立即回调 onUpdateSelection，用轻量兜底刷新英文候选。 */
+    private var englishSuggestJob: Job? = null
+
+    /** 最近一次编辑器报告的光标位置，供英文补全做原子替换（避免先删空触发搜索框重置）。 */
+    private var lastSelStart = -1
+    private var lastSelEnd = -1
 
     /** 行内预编辑的当前拼写（拼音），键盘顶栏左边会显示它。 */
     val currentComposingText: String get() = composingText
@@ -430,7 +443,12 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
             performEditorActionNow()
             return
         }
-        postRimeJob { processKey(RimeKeyMapping.RimeKey_Return, 0u) }
+        commitPinyinSpelling()
+    }
+
+    /** 候选行的 ✕ 和组合中的底行动作键都只确认拼写，不执行宿主动作。 */
+    fun commitPinyinSpelling() {
+        postRimeJob { commitRawInput() }
     }
 
     private fun performEditorActionNow() {
@@ -545,8 +563,11 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
             candidatesEnd,
         )
         cursorUpdateIndex += 1
+        lastSelStart = newSelStart
+        lastSelEnd = newSelEnd
         handleCursorUpdate(newSelStart, newSelEnd, candidatesStart, candidatesEnd, cursorUpdateIndex)
         inputView?.updateSelection(newSelStart, newSelEnd)
+        englishSuggestJob?.cancel()
         updateEnglishSuggestions()
     }
 
@@ -673,7 +694,11 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         restarting: Boolean,
     ) {
         composingText = ""
+        lastSelStart = attribute.initialSelStart
+        lastSelEnd = attribute.initialSelEnd
         justCommittedEnglishWord = null
+        dismissedEnglishWord = null
+        englishSuggestJob?.cancel()
         Timber.d("onStartInput: restarting=$restarting")
         val isNullType = attribute.inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_NULL
         postRimeJob {
@@ -981,7 +1006,25 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         if (metaState and KeyEvent.META_ALT_ON != 0) {
             sendUpKeyEvent(eventTime, KeyEvent.KEYCODE_ALT_LEFT)
         }
+        if (rime.run { statusCached }.isAsciiMode && isEnglishSuggestionTriggerKey(keyEventCode)) {
+            scheduleEnglishSuggestionsRefresh()
+        }
         return true
+    }
+
+    private fun isEnglishSuggestionTriggerKey(keyCode: Int): Boolean =
+        keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z ||
+            keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 ||
+            keyCode == KeyEvent.KEYCODE_DEL ||
+            keyCode == KeyEvent.KEYCODE_SPACE
+
+    private fun scheduleEnglishSuggestionsRefresh() {
+        englishSuggestJob?.cancel()
+        englishSuggestJob =
+            lifecycleScope.launch {
+                delay(45)
+                updateEnglishSuggestions()
+            }
     }
 
     private fun forwardKeyEvent(event: KeyEvent): Boolean {
@@ -1183,9 +1226,25 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
      * 字母直接上屏（输入框里不留组合下划线），候选由 [EnglishCompleter] 按前缀给。
      */
     fun switchInputLanguage(english: Boolean) {
-        // 切语言时先清掉正在拼的中文组合：不清的话 ascii 切过去以后，
-        // 输入框里那截带下划线的拼音还留着，接着打的英文字母会接在它后面。
+        // 切语言时先处理正在拼的中文组合：
+        // 切到英文（english = true）时，把当前组合里的原文（如拼音里打的大写 JACK 或忘切英文的字母）
+        // 保留上屏而不是直接扔掉；切回中文或空组合时正常清空。
         justCommittedEnglishWord = null
+        dismissedEnglishWord = null
+        englishSuggestJob?.cancel()
+        val pending = if (english) composingText else ""
+        if (pending.isNotEmpty()) {
+            currentInputConnection?.let { ic ->
+                ic.beginBatchEdit()
+                try {
+                    ic.commitText(pending, 1)
+                    composingText = ""
+                } finally {
+                    ic.endBatchEdit()
+                }
+            }
+            VoiceSession.onComposingEnded()
+        }
         postRimeJob {
             clearComposition()
             setRuntimeOption("ascii_mode", english)
@@ -1200,11 +1259,70 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         }
     }
 
+    /** 拼音候选行点中常用短语：就地替换输入框里的未上屏拼音，再异步清空 Rime 内部组合。 */
+    fun commitQuickPhraseFromPinyin(text: String) {
+        val ic = currentInputConnection ?: return
+        // 先清零 composingText 并提交正文：随后异步 clearComposition() 回来的
+        // InlinePreeditMessage("") 会看到本地与目标都为空，不会再去碰输入框。
+        ic.beginBatchEdit()
+        try {
+            ic.commitText(text, 1)
+            composingText = ""
+        } finally {
+            ic.endBatchEdit()
+        }
+        inputView?.clearComposingBar()
+        postRimeJob { clearComposition() }
+        VoiceSession.onComposingEnded()
+    }
+
+    /** 双击 JackVoice 从常用短语面板直接插入：不删光标前正文，同时压住 EN 下末尾字母段的重复联想。 */
+    fun commitQuickPhraseDirect(text: String) {
+        val ic = currentInputConnection ?: return
+        ic.beginBatchEdit()
+        try {
+            ic.commitText(text, 1)
+            composingText = ""
+        } finally {
+            ic.endBatchEdit()
+        }
+        dismissedEnglishWord = null
+        englishSuggestJob?.cancel()
+        justCommittedEnglishWord =
+            text.takeLastWhile { it.code < 128 && it.isLetterOrDigit() }.ifEmpty { text }
+        justCommittedEnglishAt = SystemClock.uptimeMillis()
+        inputView?.clearEnglishSuggestions()
+        inputView?.clearComposingBar()
+        if (rime.run { statusCached }.isComposing) {
+            postRimeJob { clearComposition() }
+        }
+        VoiceSession.onComposingEnded()
+    }
+
+    /**
+     * 英文候选行点 ‹：绝对不删输入框里已经上屏的英文正文，只收起候选条和气泡退回主控栏。
+     *
+     * 记住当前词干，避免选区回调立刻又把候选弹出来；继续打字、退格或移光标后自动恢复。
+     */
+    fun dismissEnglishSuggestions() {
+        val ic = currentInputConnection
+        val word =
+            ic?.let {
+                runCatching { it.getTextBeforeCursor(32, 0)?.toString() }
+                    .getOrNull()
+                    .orEmpty()
+                    .takeLastWhile { ch -> ch.code < 128 && ch.isLetterOrDigit() }
+            }.orEmpty()
+        dismissedEnglishWord = word.ifEmpty { null }
+        englishSuggestJob?.cancel()
+        inputView?.clearEnglishSuggestions()
+    }
+
     private fun postOnMain(block: () -> Unit) {
         lifecycleScope.launch { block() }
     }
 
-    /** 英文候选：读光标前那个单词，按词频前缀补全。 */
+    /** 英文候选：读光标前词干，合并常用短语与词频前缀补全。 */
     fun updateEnglishSuggestions() {
         if (!rime.run { statusCached }.isAsciiMode) {
             inputView?.clearEnglishSuggestions()
@@ -1212,7 +1330,15 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
         }
         val ic = currentInputConnection ?: return
         val before = runCatching { ic.getTextBeforeCursor(32, 0)?.toString() }.getOrNull().orEmpty()
-        val word = before.takeLastWhile { it.code < 128 && it.isLetter() }
+        val word = before.takeLastWhile { it.code < 128 && it.isLetterOrDigit() }
+        val dismissed = dismissedEnglishWord
+        if (dismissed != null) {
+            if (word.equals(dismissed, ignoreCase = true)) {
+                inputView?.clearEnglishSuggestions()
+                return
+            }
+            dismissedEnglishWord = null
+        }
         val committed = justCommittedEnglishWord
         if (committed != null) {
             // 提交后的第一次选区回调可能还读到删剩的词干（编辑器回读有延迟），
@@ -1230,38 +1356,80 @@ open class TrimeInputMethodService : LifecycleInputMethodService() {
             inputView?.clearEnglishSuggestions()
             return
         }
-        EnglishCompleter.ensureLoaded(this)
-        val items = EnglishCompleter.complete(word)
-        if (items.isEmpty()) {
+        val phrases = QuickPhrases.match(this, word)
+        val englishItems =
+            if (word.all { it.isLetter() }) {
+                EnglishCompleter.ensureLoaded(this)
+                EnglishCompleter.complete(word)
+            } else {
+                emptyList()
+            }
+        val merged = QuickPhraseMatcher.mergeWithEnglish(englishItems, phrases)
+        if (merged.items.isEmpty()) {
             inputView?.clearEnglishSuggestions()
             return
         }
-        inputView?.showEnglishSuggestions(word, items)
+        inputView?.showEnglishSuggestions(word, merged)
     }
 
     /**
-     * 点英文候选：把刚打的词干删掉，换成整词（不留下划线，所以只能这样补）。
+     * 点英文候选或英文态常用短语：把刚打的词干原地替换成整词/短语正文。
      *
-     * 提交后**直接收起候选**，回到「品牌 + 胶囊」那一屏；不能马上按新文本重算，
-     * 否则光标前的整词会被当成它自己的补全候选，点一次弹一次，陷入死循环。
-     * 后续 [onUpdateSelection] 的刷新由 [justCommittedEnglishWord] 压住。
+     * **绝对不能先 `deleteSurroundingText` 再 `commitText`**——当输入框里只有这几个词干字符时
+     * （如小米全局搜索框里敲了 `wx`），第一步删除会瞬间把输入框删空，宿主 `TextWatcher` 立刻
+     * 切回空态页并 `restartInput`，紧接着的 `commitText` 落到旧 Session 上直接被丢弃！
+     *
+     * 优先用单步原子替换（API 34+ `replaceText` → 通用 `setComposingRegion` + `commitText`），
+     * 输入框内容直接从词干变成目标文本，永不经过空串中间态；拿不到光标坐标时才回退旧路径。
      */
     fun commitEnglishSuggestion(word: String) {
         val ic = currentInputConnection ?: return
         val before = runCatching { ic.getTextBeforeCursor(32, 0)?.toString() }.getOrNull().orEmpty()
-        val stem = before.takeLastWhile { it.code < 128 && it.isLetter() }
-        // 删词干和提交整词必须是一次批量编辑：中间一旦触发 onUpdateSelection，
-        // 就会按「删掉一半」的文本重算候选，再点一次就会少一个字母。
+        val stem = before.takeLastWhile { it.code < 128 && it.isLetterOrDigit() }
+        val cursorEnd = resolveCollapsedCursorEnd(ic)
+
         ic.beginBatchEdit()
         try {
-            if (stem.isNotEmpty()) ic.deleteSurroundingText(stem.length, 0)
-            ic.commitText(word, 1)
+            when {
+                stem.isEmpty() -> ic.commitText(word, 1)
+
+                cursorEnd != null && cursorEnd >= stem.length -> {
+                    val start = cursorEnd - stem.length
+                    val replacedAtomically =
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                            runCatching { ic.replaceText(start, cursorEnd, word, 1, null) }.getOrDefault(false)
+                    if (!replacedAtomically) {
+                        ic.setComposingRegion(start, cursorEnd)
+                        ic.commitText(word, 1)
+                    }
+                }
+
+                else -> {
+                    ic.deleteSurroundingText(stem.length, 0)
+                    ic.commitText(word, 1)
+                }
+            }
         } finally {
             ic.endBatchEdit()
         }
-        justCommittedEnglishWord = word
+        dismissedEnglishWord = null
+        englishSuggestJob?.cancel()
+        justCommittedEnglishWord =
+            word.takeLastWhile { it.code < 128 && it.isLetterOrDigit() }.ifEmpty { word }
         justCommittedEnglishAt = SystemClock.uptimeMillis()
         inputView?.clearEnglishSuggestions()
+    }
+
+    /** 取当前无选区折叠光标的绝对下标；优先问输入框实时取，取不到时退回最近一次选区回调。 */
+    private fun resolveCollapsedCursorEnd(ic: InputConnection): Int? {
+        val et = runCatching { ic.getExtractedText(ExtractedTextRequest(), 0) }.getOrNull()
+        if (et != null && et.selectionStart >= 0 && et.selectionStart == et.selectionEnd) {
+            return et.startOffset + et.selectionEnd
+        }
+        if (lastSelStart >= 0 && lastSelStart == lastSelEnd) {
+            return lastSelEnd
+        }
+        return null
     }
 
     fun clearTextSelection() {

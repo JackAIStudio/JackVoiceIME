@@ -39,7 +39,9 @@ import com.osfans.trime.util.buildIntentFromArgument
 import com.osfans.trime.util.customFormatDateTime
 import com.osfans.trime.util.isAsciiPrintable
 import com.osfans.trime.util.toast
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.kodein.di.DI
 import org.kodein.di.DIAware
 import org.kodein.di.instance
@@ -111,6 +113,13 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
         input
     }
 
+    // 和普通按键排同一条队。先让 Rime 提交当前拼音候选，再向输入框追加原文，
+    // 否则直接 commitText 会覆盖还带下划线的拼音，或抢在前一个按键之前上屏。
+    private suspend fun RimeApi.commitLiteral(text: String) {
+        if (statusCached.isComposing) commitComposition()
+        withContext(Dispatchers.Main) { service.commitText(text) }
+    }
+
     val listener by lazy {
         object : KeyboardActionListener {
             override fun onPress(keyEventCode: Int) {
@@ -124,7 +133,7 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 val text = action.getText(KeyboardWindow.currentKeyboard)
                 val shouldHandle = when {
                     action.commit.isNotEmpty() -> {
-                        service.commitText(action.commit)
+                        service.postRimeJob { commitLiteral(action.commit) }
                         false
                     }
 
@@ -444,11 +453,6 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                 // 这里必须挡在 postRimeJob 前面：一旦进了 Rime，拼音会开始组字。
                 if (keyboardWindow.handleEmojiText(input)) return
 
-                val status = rime.run { statusCached }
-                if (!input[0].isAsciiPrintable() && status.isComposing) {
-                    service.postRimeJob { commitComposition() }
-                }
-
                 val escaped = input.replace("{}", "{braceleft}{braceright}")
                 var i = 0
                 while (i < escaped.length) {
@@ -462,7 +466,7 @@ class CommonKeyboardActionListener(override val di: DI) : DIAware {
                             val token = value.removeSurrounding("{", "}")
                             onAction(theme.resolveAction(token))
                         } else if (!value[0].isAsciiPrintable()) {
-                            service.commitText(value)
+                            commitLiteral(value)
                         } else {
                             simulateKeySequence(value)
                         }

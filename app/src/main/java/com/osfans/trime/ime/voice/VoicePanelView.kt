@@ -71,6 +71,9 @@ class VoicePanelView(
     var onPreviewCommit: (() -> Unit)? = null
     var onPreviewDiscard: (() -> Unit)? = null
 
+    /** 常用短语覆盖层（双击左上角 JackVoice 弹出）。 */
+    val quickPhraseOverlay = QuickPhraseOverlayView(context)
+
     /** 顶部切换胶囊，语音面板与打字键盘共用同一个组件。 */
     val toolbar =
         VoiceToolbarView(context).apply {
@@ -553,6 +556,8 @@ class VoicePanelView(
                 bottomMargin = dp(BOTTOM_SAFE_DP + KEY_ROW_DP + 8)
             },
         )
+        // 双击左上角 JackVoice 时盖在整块语音面板上方，不改变面板高度。
+        addView(quickPhraseOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         setEngine(AsrEngine.Cloud)
         setState(VoiceState.Idle)
@@ -1030,6 +1035,7 @@ class VoicePanelView(
     fun refreshColors() {
         setBackgroundColor(JvColors.keyboardBg)
         toolbar.refreshColors()
+        quickPhraseOverlay.refreshColors()
         refreshEngineLabel()
         statusView.setTextColor(JvColors.textSecondary)
         retryCancelView.setTextColor(JvColors.accent)

@@ -41,6 +41,9 @@ import com.osfans.trime.ime.voice.HotwordTableSync
 import com.osfans.trime.ime.voice.LocalModelManager
 import com.osfans.trime.ime.voice.MuteMode
 import com.osfans.trime.ime.voice.PunctuationMode
+import com.osfans.trime.ime.voice.QuickPhrase
+import com.osfans.trime.ime.voice.QuickPhraseMatcher
+import com.osfans.trime.ime.voice.QuickPhrases
 import com.osfans.trime.ime.voice.VoiceAudio
 import com.osfans.trime.ime.voice.VoiceAudioPlayer
 import com.osfans.trime.ime.voice.VoiceDictionary
@@ -97,15 +100,16 @@ class JackVoiceActivity :
     private lateinit var content: FrameLayout
     private lateinit var barItems: List<Pair<LinearLayout, Pair<android.widget.ImageView, TextView>>>
 
-    private enum class DictionaryTab { Hotwords, Replacements }
+    private enum class DictionaryTab { Hotwords, Replacements, Phrases }
 
     private var dictionaryTab = DictionaryTab.Hotwords
     private var currentTab = Tab.Home
     private var syncTicker: Job? = null
 
-    private companion object {
-        const val STATE_TAB = "jackvoice_tab"
-        const val STATE_DICTIONARY_TAB = "jackvoice_dictionary_tab"
+    companion object {
+        const val EXTRA_OPEN_PHRASES = "jackvoice_open_phrases"
+        private const val STATE_TAB = "jackvoice_tab"
+        private const val STATE_DICTIONARY_TAB = "jackvoice_dictionary_tab"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -125,6 +129,11 @@ class JackVoiceActivity :
                 ?.getInt(STATE_DICTIONARY_TAB, DictionaryTab.Hotwords.ordinal)
                 ?.let { DictionaryTab.entries.getOrNull(it) }
                 ?: DictionaryTab.Hotwords
+
+        if (intent?.getBooleanExtra(EXTRA_OPEN_PHRASES, false) == true) {
+            currentTab = Tab.Dictionary
+            dictionaryTab = DictionaryTab.Phrases
+        }
 
         val root =
             LinearLayout(this).apply {
@@ -173,6 +182,15 @@ class JackVoiceActivity :
         // 切到别的 Tab 时历史卡片会被重建：播放器回调要跟着换一批控件。
         VoiceAudioPlayer.addListener(audioPlayerListener)
         select(currentTab)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_PHRASES, false)) {
+            dictionaryTab = DictionaryTab.Phrases
+            select(Tab.Dictionary)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1111,11 +1129,12 @@ class JackVoiceActivity :
 
         val hotwords = VoiceDictionary.hotwords(this)
         val rules = VoiceDictionary.rules(this)
+        val phrases = QuickPhrases.list(this)
 
         col.addView(
             Jv.text(
                 this,
-                "热词负责听准，替换词只在终稿后本地生效。当前 ${hotwords.size} 条热词、${rules.size} 条替换规则。",
+                "热词负责听准，替换词在终稿后生效，常用短语在拼音和英文打字时随敲随出。当前 ${hotwords.size} 条热词、${rules.size} 条替换规则、${phrases.size} 条常用短语。",
                 13f,
                 Jv.TEXT2,
             ).apply {
@@ -1150,6 +1169,13 @@ class JackVoiceActivity :
         seg.addView(
             segment("替换词 ${rules.size}", dictionaryTab == DictionaryTab.Replacements) {
                 dictionaryTab = DictionaryTab.Replacements
+                select(Tab.Dictionary)
+            },
+            weight(),
+        )
+        seg.addView(
+            segment("短语 ${phrases.size}", dictionaryTab == DictionaryTab.Phrases) {
+                dictionaryTab = DictionaryTab.Phrases
                 select(Tab.Dictionary)
             },
             weight(),
@@ -1202,6 +1228,30 @@ class JackVoiceActivity :
                     col.addView(card)
                 }
                 col.addView(Jv.primaryButton(this, "添加替换词") { editRuleDialog(null) })
+            }
+
+            DictionaryTab.Phrases -> {
+                col.addView(
+                    Jv.text(
+                        this,
+                        "在拼音或英文下完整敲出触发码（如 wx、gw）即可在候选栏一键上屏；也可在键盘或语音面板左上角双击 JackVoice 直接调出全部短语。",
+                        12f,
+                        Jv.TEXT2,
+                    ).apply {
+                        setPadding(Jv.dp(this@JackVoiceActivity, 24), Jv.dp(this@JackVoiceActivity, 10), Jv.dp(this@JackVoiceActivity, 24), Jv.dp(this@JackVoiceActivity, 8))
+                    },
+                )
+                if (phrases.isEmpty()) {
+                    col.addView(dictionaryEmpty("还没有常用短语，可以把微信号、官网、手机号加进来"))
+                } else {
+                    val card = Jv.card(this)
+                    phrases.forEachIndexed { i, phrase ->
+                        card.addView(phraseRow(phrase))
+                        if (i != phrases.lastIndex) card.addView(Jv.divider(this))
+                    }
+                    col.addView(card)
+                }
+                col.addView(Jv.primaryButton(this, "添加常用短语") { editPhraseDialog(null) })
             }
         }
         return Jv.page(col)
@@ -1271,6 +1321,119 @@ class JackVoiceActivity :
         box.addView(iconText("编辑") { editRuleDialog(rule) })
         box.addView(iconText("删除", Jv.DANGER) { confirmRemoveRule(rule) })
         return box
+    }
+
+    private fun phraseRow(phrase: QuickPhrase): View {
+        val box =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 12), Jv.dp(this@JackVoiceActivity, 8), Jv.dp(this@JackVoiceActivity, 12))
+            }
+        val column =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+        column.addView(
+            Jv.text(this, phrase.content, 15f).apply {
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            },
+        )
+        column.addView(
+            Jv.text(this, "触发码：${phrase.trigger}", 12f, Jv.TEXT2).apply {
+                setPadding(0, Jv.dp(this@JackVoiceActivity, 5), 0, 0)
+            },
+        )
+        box.addView(column, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        box.addView(iconText("编辑") { editPhraseDialog(phrase) })
+        box.addView(iconText("删除", Jv.DANGER) { confirmRemovePhrase(phrase) })
+        return box
+    }
+
+    private fun confirmRemovePhrase(phrase: QuickPhrase) {
+        AlertDialog
+            .Builder(this)
+            .setTitle("删除常用短语？")
+            .setMessage("「${phrase.trigger} → ${phrase.content}」会从常用短语中删除。")
+            .setPositiveButton("删除") { _, _ ->
+                QuickPhrases.remove(this, phrase.trigger)
+                select(Tab.Dictionary)
+            }.setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun editPhraseDialog(phrase: QuickPhrase?) {
+        val triggerInput =
+            EditText(this).apply {
+                hint = "如 wx、gw、sj（2 位以上字母/数字）"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                setSingleLine()
+                setText(phrase?.trigger.orEmpty())
+            }
+        val contentInput =
+            EditText(this).apply {
+                hint = "例如微信号、https://…、手机号"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                maxLines = 3
+                setText(phrase?.content.orEmpty())
+            }
+        val box =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(Jv.dp(this@JackVoiceActivity, 20), Jv.dp(this@JackVoiceActivity, 8), Jv.dp(this@JackVoiceActivity, 20), 0)
+                addView(Jv.text(this@JackVoiceActivity, "触发码", 12f, Jv.TEXT2))
+                addView(triggerInput)
+                addView(
+                    Jv.text(this@JackVoiceActivity, "短语内容", 12f, Jv.TEXT2).apply {
+                        setPadding(0, Jv.dp(this@JackVoiceActivity, 12), 0, 0)
+                    },
+                )
+                addView(contentInput)
+                addView(
+                    Jv.text(
+                        this@JackVoiceActivity,
+                        "拼音和英文下均生效：拼音里排在第 2 位防空格误触，英文里排首位；随时双击键盘左上角 JackVoice 可直接调出全部短语。",
+                        12f,
+                        Jv.TEXT2,
+                    ).apply {
+                        setPadding(0, Jv.dp(this@JackVoiceActivity, 10), 0, 0)
+                    },
+                )
+            }
+        val dialog =
+            AlertDialog
+                .Builder(this)
+                .setTitle(if (phrase == null) "添加常用短语" else "编辑常用短语")
+                .setView(box)
+                .setPositiveButton(if (phrase == null) "添加" else "保存", null)
+                .setNegativeButton(android.R.string.cancel, null)
+                .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val trigger = triggerInput.text.toString().trim()
+                val content = contentInput.text.toString().trim()
+                if (!QuickPhraseMatcher.isValidTrigger(trigger)) {
+                    triggerInput.error = "请输入 2–24 位英文字母或数字（如 wx、gw）"
+                    return@setOnClickListener
+                }
+                if (content.isEmpty()) {
+                    contentInput.error = "不能为空"
+                    return@setOnClickListener
+                }
+                val ok =
+                    if (phrase == null) {
+                        QuickPhrases.addOrUpdate(this, trigger, content)
+                    } else {
+                        QuickPhrases.update(this, phrase.trigger, trigger, content)
+                    }
+                if (ok) {
+                    dialog.dismiss()
+                    select(Tab.Dictionary)
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun confirmRemoveHotword(word: String) {

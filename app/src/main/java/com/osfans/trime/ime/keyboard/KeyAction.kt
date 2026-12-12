@@ -156,8 +156,14 @@ class KeyAction(
                 return adjustCase(shiftLabel, keyboard)
             }
         }
-        // 仅在为空格键且 label 为空时才去查询 schema 名称，先检查键码以减少无谓计算
-        val displayLabel = takeIf { code == KeyEvent.KEYCODE_SPACE && label.isEmpty() }?.let { getSpaceKeySchemaName() } ?: label
+        // 仅在为空格键且 label 为空时才去查询 schema 名称，先检查键码以减少无谓计算；
+        // 英文模式下把「空格」联动显示成「Space」，减少在 EN 状态下误以为还在中文里的情况。
+        val displayLabel =
+            when {
+                code == KeyEvent.KEYCODE_SPACE && label.isEmpty() -> getSpaceKeySchemaName()
+                code == KeyEvent.KEYCODE_SPACE && label == "空格" && rime.run { statusCached }.isAsciiMode -> "Space"
+                else -> label
+            }
         return adjustCase(displayLabel, keyboard)
     }
 

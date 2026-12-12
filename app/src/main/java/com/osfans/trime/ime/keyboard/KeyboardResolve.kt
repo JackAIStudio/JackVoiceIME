@@ -4,6 +4,8 @@
 
 package com.osfans.trime.ime.keyboard
 
+import com.osfans.trime.data.theme.model.KeyActionToken
+
 /**
  * Pure resolvers for the keyboard geometry cascade (key -> keyboard config ->
  * theme style). The three legacy merge conventions are kept explicit so the
@@ -78,3 +80,19 @@ internal fun asciiModeOnAttach(
     layoutAsciiMode: Boolean,
     currentAsciiMode: Boolean,
 ): Boolean? = if (resetAsciiMode && layoutAsciiMode != currentAsciiMode) layoutAsciiMode else null
+
+/** 同一组长按选项供两个语言使用。按当前键面去掉重复项，首项是原地松手时的默认值。 */
+internal fun popupChoices(options: List<String>, primary: String): List<String> =
+    if (primary.isEmpty() || primary !in options) options else options.filterNot { it == primary }.ifEmpty { options }
+
+/** 包括由多个字符组成的标点，如中文省略号和破折号。 */
+internal val String.isPopupSymbol: Boolean
+    get() = isNotEmpty() && none { it.isLetterOrDigit() || it.isWhitespace() }
+
+/** 直出的符号键长按仍按原文提交，避免半角标点重新触发 Rime 转换或候选。 */
+internal fun popupToken(value: String, primary: String): KeyActionToken =
+    if (primary.isNotEmpty() && value.isPopupSymbol) {
+        KeyActionToken.Inline(label = value, commit = value)
+    } else {
+        KeyActionToken.Plain(value)
+    }
