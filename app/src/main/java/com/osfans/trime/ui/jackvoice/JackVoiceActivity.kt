@@ -22,6 +22,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -30,6 +31,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.lifecycle.lifecycleScope
+import com.hjq.permissions.OnPermissionCallback
+import com.hjq.permissions.Permission
+import com.hjq.permissions.XXPermissions
 import com.osfans.trime.BuildConfig
 import com.osfans.trime.R
 import com.osfans.trime.data.prefs.AppPrefs
@@ -38,7 +42,9 @@ import com.osfans.trime.ime.voice.AsrEngine
 import com.osfans.trime.ime.voice.GlossarySyncClient
 import com.osfans.trime.ime.voice.GlossarySyncManager
 import com.osfans.trime.ime.voice.HotwordTableSync
+import com.osfans.trime.ime.voice.LocalAsrEngine
 import com.osfans.trime.ime.voice.LocalModelManager
+import com.osfans.trime.ime.voice.MicStatus
 import com.osfans.trime.ime.voice.MuteMode
 import com.osfans.trime.ime.voice.PunctuationMode
 import com.osfans.trime.ime.voice.QuickPhrase
@@ -48,12 +54,17 @@ import com.osfans.trime.ime.voice.VoiceAudio
 import com.osfans.trime.ime.voice.VoiceAudioPlayer
 import com.osfans.trime.ime.voice.VoiceDictionary
 import com.osfans.trime.ime.voice.VoiceFailure
+import com.osfans.trime.ime.voice.VoiceFinalResult
 import com.osfans.trime.ime.voice.VoiceHistory
 import com.osfans.trime.ime.voice.VoiceMemos
 import com.osfans.trime.ime.voice.VoiceMemosSyncManager
+import com.osfans.trime.ime.voice.VoiceOrigin
 import com.osfans.trime.ime.voice.VoicePrefs
 import com.osfans.trime.ime.voice.VoiceResidentService
+import com.osfans.trime.ime.voice.VoiceSession
+import com.osfans.trime.ime.voice.VoiceState
 import com.osfans.trime.ime.voice.VoiceStats
+import com.osfans.trime.ime.voice.VoiceStopSource
 import com.osfans.trime.ime.voice.VoiceTranscriber
 import com.osfans.trime.ui.main.MainActivity
 import kotlinx.coroutines.Dispatchers
@@ -97,8 +108,19 @@ class JackVoiceActivity :
         Settings("设置", R.drawable.ic_baseline_settings_24),
     }
 
+    private lateinit var rootFrame: FrameLayout
     private lateinit var content: FrameLayout
     private lateinit var barItems: List<Pair<LinearLayout, Pair<android.widget.ImageView, TextView>>>
+
+    /** 首页实时听写卡与统计容器引用，用于原地无闪烁刷新。 */
+    private var homeLiveCard: HomeLiveCardView? = null
+    private var homeMetricsContainer: LinearLayout? = null
+
+    /** 全屏实时听写文字流界面，按需叠加在 [rootFrame] 顶层。 */
+    private var liveOverlay: LiveDictationView? = null
+    private var systemBarTopInset = 0
+    private var systemBarBottomInset = 0
+    private var pendingLocalSwitch = false
 
     private enum class DictionaryTab { Hotwords, Replacements, Phrases }
 
@@ -106,10 +128,99 @@ class JackVoiceActivity :
     private var currentTab = Tab.Home
     private var syncTicker: Job? = null
 
+    private val backCallback =
+        object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                closeLiveDictation()
+            }
+        }
+
+    private val voiceSessionListener =
+        object : VoiceSession.Listener {
+            override fun onVoiceStateChanged(state: VoiceState) {
+                onMain {
+                    homeLiveCard?.onStateChanged(state)
+                    liveOverlay?.onStateChanged(state)
+                }
+            }
+
+            override fun onVoicePartial(text: String) {
+                onMain {
+                    homeLiveCard?.onPartial(text)
+                    liveOverlay?.onPartial(text)
+                }
+            }
+
+            override fun onVoiceLevel(level: Float) {
+                onMain {
+                    homeLiveCard?.onLevel(level)
+                    liveOverlay?.onLevel(level)
+                }
+            }
+
+            override fun onVoiceNotice(text: String) {
+                onMain {
+                    val overlay = liveOverlay
+                    if (overlay != null) {
+                        overlay.onNotice(text)
+                    } else {
+                        toast(text)
+                    }
+                }
+            }
+
+            override fun onVoiceFinal(result: VoiceFinalResult) {
+                onMain {
+                    homeLiveCard?.onFinal(result)
+                    liveOverlay?.onFinal(result)
+                    if (currentTab == Tab.Home) {
+                        refreshHomeMetrics()
+                    } else if (currentTab == Tab.History && VoiceAudioPlayer.playingEntryId == null) {
+                        select(Tab.History)
+                    } else if (currentTab == Tab.Memos && result.filedAsMemo) {
+                        select(Tab.Memos)
+                    }
+                }
+            }
+        }
+
+    private val localModelListener =
+        LocalModelManager.Listener { status ->
+            onMain {
+                when (status.state) {
+                    LocalModelManager.State.Downloading -> {
+                        if (pendingLocalSwitch) {
+                            showLiveFeedback("本地模型下载 ${status.progress}%")
+                        }
+                    }
+
+                    LocalModelManager.State.Ready -> {
+                        if (pendingLocalSwitch) {
+                            pendingLocalSwitch = false
+                            VoicePrefs.setEngine(this, AsrEngine.Local)
+                            LocalAsrEngine.preload(LocalModelManager.modelDir(this))
+                            syncLiveEngineViews()
+                            showLiveFeedback("本地模型已就绪，已切到本地")
+                        }
+                    }
+
+                    LocalModelManager.State.Failed -> {
+                        if (pendingLocalSwitch) {
+                            pendingLocalSwitch = false
+                            showLiveFeedback("本地模型下载失败：${status.message}")
+                        }
+                    }
+
+                    LocalModelManager.State.Missing -> Unit
+                }
+            }
+        }
+
     companion object {
         const val EXTRA_OPEN_PHRASES = "jackvoice_open_phrases"
         private const val STATE_TAB = "jackvoice_tab"
         private const val STATE_DICTIONARY_TAB = "jackvoice_dictionary_tab"
+        private const val STATE_LIVE_OPEN = "jackvoice_live_open"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -129,19 +240,20 @@ class JackVoiceActivity :
                 ?.getInt(STATE_DICTIONARY_TAB, DictionaryTab.Hotwords.ordinal)
                 ?.let { DictionaryTab.entries.getOrNull(it) }
                 ?: DictionaryTab.Hotwords
+        val restoreLiveOpen = savedInstanceState?.getBoolean(STATE_LIVE_OPEN, false) == true
 
         if (intent?.getBooleanExtra(EXTRA_OPEN_PHRASES, false) == true) {
             currentTab = Tab.Dictionary
             dictionaryTab = DictionaryTab.Phrases
         }
 
-        val root =
+        val mainLayout =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Jv.BG)
             }
         content = FrameLayout(this)
-        root.addView(
+        mainLayout.addView(
             content,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -164,30 +276,49 @@ class JackVoiceActivity :
             bar.first,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Jv.dp(this, 62)),
         )
-        root.addView(
+        mainLayout.addView(
             barOuter,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
         barItems = bar.second
 
-        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+        rootFrame =
+            FrameLayout(this).apply {
+                setBackgroundColor(Jv.BG)
+                addView(
+                    mainLayout,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            }
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            systemBarTopInset = bars.top
+            systemBarBottomInset = bars.bottom
             content.updatePadding(top = bars.top)
             barOuter.updatePadding(bottom = bars.bottom)
+            liveOverlay?.updatePadding(top = bars.top, bottom = bars.bottom)
             insets
         }
 
-        setContentView(root)
+        onBackPressedDispatcher.addCallback(this, backCallback)
+
+        setContentView(rootFrame)
         GlossarySyncManager.addListener(this)
         // 切到别的 Tab 时历史卡片会被重建：播放器回调要跟着换一批控件。
         VoiceAudioPlayer.addListener(audioPlayerListener)
         select(currentTab)
+        if (restoreLiveOpen) openLiveDictation()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_OPEN_PHRASES, false)) {
+            closeLiveDictation()
             dictionaryTab = DictionaryTab.Phrases
             select(Tab.Dictionary)
         }
@@ -196,7 +327,18 @@ class JackVoiceActivity :
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putInt(STATE_TAB, currentTab.ordinal)
         outState.putInt(STATE_DICTIONARY_TAB, dictionaryTab.ordinal)
+        outState.putBoolean(STATE_LIVE_OPEN, liveOverlay != null)
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        VoiceSession.reconcileIfStale()
+        VoiceSession.addListener(voiceSessionListener)
+        LocalModelManager.addListener(localModelListener)
+        val engine = effectiveEngine()
+        homeLiveCard?.syncFromSession(engine)
+        liveOverlay?.bindAndRefresh(engine)
     }
 
     override fun onResume() {
@@ -212,6 +354,11 @@ class JackVoiceActivity :
                 VoiceMemosSyncManager.onForeground(this@JackVoiceActivity)
             }
         }
+        // 用户刚从系统设置切完输入法 / 授完权 / 切完引擎回来：原地刷新首页状态与统计。
+        if (currentTab == Tab.Home) {
+            homeLiveCard?.syncFromSession(effectiveEngine())
+            refreshHomeMetrics()
+        }
         // 用户在这里改过 API Key / 引擎 / 开关，回到前台时重新对一次条件：
         // 之前因为「缺 Key / 模型没下好」而没挂出来的常驻通知，现在该出来了。
         runCatching { VoiceResidentService.ensure(this) }
@@ -223,6 +370,12 @@ class JackVoiceActivity :
         // 离开 App（或切走）就别在后台接着放录音。
         VoiceAudioPlayer.stop()
         super.onPause()
+    }
+
+    override fun onStop() {
+        VoiceSession.removeListener(voiceSessionListener)
+        LocalModelManager.removeListener(localModelListener)
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -284,6 +437,10 @@ class JackVoiceActivity :
     private fun select(tab: Tab) {
         // 卡片一换就没人管那条播放中的录音了：先停掉，别让声音留在后台。
         if (tab != Tab.History && VoiceAudioPlayer.playingEntryId != null) VoiceAudioPlayer.stop()
+        if (tab != Tab.Home) {
+            homeLiveCard = null
+            homeMetricsContainer = null
+        }
         currentTab = tab
         Tab.entries.forEachIndexed { i, t ->
             val (icon, label) = barItems[i].second
@@ -310,7 +467,7 @@ class JackVoiceActivity :
         )
     }
 
-    // ── 首页 ────────────────────────────────────────────────────────────
+    // ── 首页与实时听写 ───────────────────────────────────────────────────
 
     private fun homePage(): View {
         val col = Jv.column(this)
@@ -327,7 +484,44 @@ class JackVoiceActivity :
         )
         col.addView(brand)
 
-        col.addView(heroCard())
+        // 首屏主角：实时听写卡片。说话时实时展示波形、计时和完整识别文字，
+        // 空闲时可一键开录、复制刚说完的话，或展开全屏实时文字流。
+        val liveCard =
+            HomeLiveCardView(this).apply {
+                onStartTap = { startDictationFromApp() }
+                onStopTap = { stopDictationFromApp() }
+                onFinishNowTap = { finishNowFromApp() }
+                onExpandTap = { openLiveDictation() }
+                onCopyText = { copyToClipboardWithToast(it) }
+                onSaveMemo = { entryId, text -> saveEntryAsMemo(entryId, text) }
+                syncFromSession(effectiveEngine())
+            }
+        homeLiveCard = liveCard
+        col.addView(liveCard)
+
+        val metrics =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+        homeMetricsContainer = metrics
+        populateHomeMetrics(metrics)
+        col.addView(metrics)
+
+        return Jv.page(col)
+    }
+
+    private fun refreshHomeMetrics() {
+        val container = homeMetricsContainer ?: return
+        populateHomeMetrics(container)
+    }
+
+    private fun populateHomeMetrics(container: LinearLayout) {
+        container.removeAllViews()
+
+        val ready = isImeReadyForBanner()
+        if (!ready) {
+            container.addView(setupGuideCard())
+        }
 
         val stats = VoiceStats.compute(VoiceHistory.list(this))
         val words = Jv.humanCount(stats.words)
@@ -349,7 +543,7 @@ class JackVoiceActivity :
         row2.addView(Jv.statCell(this, "${stats.avgWordsPerMinute}", "字/分", "平均听写速度"), weight())
         row2.addView(Jv.statCell(this, total.first, total.second, "总听写时间"), weight())
         statsCard.addView(row2)
-        col.addView(statsCard)
+        container.addView(statsCard)
 
         val streakCard = Jv.card(this)
         val streakRow =
@@ -360,14 +554,14 @@ class JackVoiceActivity :
         streakRow.addView(Jv.statCell(this, "${stats.streakDays}", "天", "当前连续"), weight())
         streakRow.addView(Jv.statCell(this, "${stats.longestStreakDays}", "天", "最长连续"), weight())
         streakCard.addView(streakRow)
-        col.addView(streakCard)
+        container.addView(streakCard)
 
         // 待办入口。底栏已经有那一格，这里再放一行是因为**底栏那格只有图标和字**，
         // 用户看不出里面攒了几条。有内容时才出现，空的时候不占地方。
         // 只数未完成的：和待办页的列表口径一致，否则会出现「显示 3 条、点进去只有 1 条」。
         val memoCount = VoiceMemos.list(this).count { !it.completed }
         if (memoCount > 0) {
-            col.addView(
+            container.addView(
                 Jv.row(
                     this,
                     getString(R.string.voice_memo_badge_count, memoCount),
@@ -380,19 +574,32 @@ class JackVoiceActivity :
             )
         }
 
-        return Jv.page(col)
+        // 输入法已全部就绪时，退到列表底部做一张克制的单行入口，不占用首屏黄金位置。
+        if (ready) {
+            container.addView(
+                Jv.row(
+                    this,
+                    "跨应用语音听写已就绪",
+                    "去系统设置里切换输入法",
+                    chevron = true,
+                ) {
+                    runCatching { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+                }.let {
+                    Jv.card(this).apply { addView(it) }
+                },
+            )
+        }
     }
 
     private fun weight() = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
 
-    /** 首页顶部那张「键盘状态」卡，替代 Typeless 的桌面端推广位。 */
-    private fun heroCard(): View {
-        val ready = isImeEnabled() && isImeDefault() && hasMic()
+    /** 仍有待完成的配置项时，在首页给出醒目的一键引导卡。 */
+    private fun setupGuideCard(): View {
         val card = Jv.card(this, Jv.CARD, 20)
         card.addView(
             Jv.text(
                 this,
-                if (ready) "跨应用语音听写已就绪" else "还差几步就能用了",
+                "还差几步就能用了",
                 19f,
                 Jv.TEXT,
                 bold = true,
@@ -404,19 +611,222 @@ class JackVoiceActivity :
             },
         )
         card.addView(
-            Jv.primaryButton(
-                this,
-                if (ready) "去系统设置里切换输入法" else "一键检查并开启",
-            ) {
-                if (ready) {
-                    runCatching { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
-                } else {
-                    runCatching { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+            Jv.primaryButton(this, "一键检查并开启") {
+                when {
+                    !hasMic() -> requestMicPermissionThen(startAfterGranted = false)
+                    !isImeEnabled() || !isImeDefault() ->
+                        runCatching { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+                    else -> select(Tab.Settings)
                 }
             },
         )
         card.setPadding(0, 0, 0, Jv.dp(this, 18))
         return card
+    }
+
+    private fun isImeReadyForBanner(): Boolean {
+        if (!isImeEnabled() || !isImeDefault() || !hasMic()) return false
+        return when (VoicePrefs.engine(this)) {
+            AsrEngine.Local -> LocalModelManager.isReady(this)
+            AsrEngine.Cloud -> VoicePrefs.apiKey(this).isNotBlank()
+        }
+    }
+
+    // ── 全屏实时文字流界面与交互控制 ────────────────────────────────────
+
+    private fun openLiveDictation() {
+        val existing = liveOverlay
+        if (existing != null) {
+            existing.bindAndRefresh(effectiveEngine())
+            return
+        }
+        val overlay =
+            LiveDictationView(this).apply {
+                updatePadding(top = systemBarTopInset, bottom = systemBarBottomInset)
+                onCloseTap = { closeLiveDictation() }
+                onStartTap = { startDictationFromApp() }
+                onStopTap = { stopDictationFromApp() }
+                onFinishNowTap = { finishNowFromApp() }
+                onEngineTap = { toggleEngineFromApp() }
+                onCopyText = { copyToClipboardWithToast(it) }
+                onSaveMemo = { entryId, text -> saveEntryAsMemo(entryId, text) }
+                bindAndRefresh(effectiveEngine())
+            }
+        liveOverlay = overlay
+        rootFrame.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        backCallback.isEnabled = true
+    }
+
+    private fun closeLiveDictation() {
+        val overlay = liveOverlay ?: return
+        rootFrame.removeView(overlay)
+        liveOverlay = null
+        backCallback.isEnabled = false
+        if (currentTab == Tab.Home) {
+            homeLiveCard?.syncFromSession(effectiveEngine())
+            refreshHomeMetrics()
+        }
+    }
+
+    private fun startDictationFromApp() {
+        VoiceSession.reconcileIfStale()
+        if (VoiceSession.state != VoiceState.Idle) return
+
+        // 1. 麦克风权限必须走系统授权弹窗（AppOps Uid mode 才会置为 foreground）。
+        val probe = MicStatus.probeBeforeStart(this)
+        if (!hasMic() || probe.reason == MicStatus.Reason.PermissionDenied) {
+            requestMicPermissionThen(startAfterGranted = true)
+            return
+        }
+        if (probe.reason == MicStatus.Reason.MicMuted) {
+            showLiveFeedback(probe.reason.message)
+            return
+        }
+
+        // 2. 检查当前识别引擎是否就绪。
+        val engine = VoicePrefs.engine(this)
+        if (engine == AsrEngine.Cloud && VoicePrefs.apiKey(this).isBlank()) {
+            showLiveFeedback("请先在设置里填语音 API Key")
+            if (liveOverlay != null) closeLiveDictation()
+            select(Tab.Settings)
+            return
+        }
+        if (engine == AsrEngine.Local && !LocalModelManager.isReady(this)) {
+            pendingLocalSwitch = true
+            if (!LocalModelManager.ensure(this)) {
+                showLiveFeedback("本地模型还没下载好，正在后台下载（约 128MB）")
+                return
+            }
+            pendingLocalSwitch = false
+        }
+
+        VoiceSession.start(this, VoiceOrigin.App)
+    }
+
+    private fun stopDictationFromApp() {
+        VoiceSession.stop(VoiceStopSource.App)
+    }
+
+    private fun finishNowFromApp() {
+        VoiceSession.finishNow(VoiceStopSource.App)
+    }
+
+    private fun toggleEngineFromApp() {
+        if (VoiceSession.state != VoiceState.Idle) {
+            showLiveFeedback("说完这一轮再切识别引擎")
+            return
+        }
+        if (VoiceSession.retryingEntryId != null) {
+            showLiveFeedback("先取消重新识别，再切引擎")
+            return
+        }
+        when (VoicePrefs.engine(this)) {
+            AsrEngine.Cloud -> {
+                if (LocalModelManager.isReady(this)) {
+                    VoicePrefs.setEngine(this, AsrEngine.Local)
+                    LocalAsrEngine.preload(LocalModelManager.modelDir(this))
+                    syncLiveEngineViews()
+                    showLiveFeedback("已切到本地识别")
+                } else {
+                    pendingLocalSwitch = true
+                    if (LocalModelManager.ensure(this)) {
+                        pendingLocalSwitch = false
+                        VoicePrefs.setEngine(this, AsrEngine.Local)
+                        LocalAsrEngine.preload(LocalModelManager.modelDir(this))
+                        syncLiveEngineViews()
+                        showLiveFeedback("已切到本地识别")
+                    } else {
+                        showLiveFeedback("正在下载本地模型（约 128MB）")
+                    }
+                }
+            }
+
+            AsrEngine.Local -> {
+                pendingLocalSwitch = false
+                VoicePrefs.setEngine(this, AsrEngine.Cloud)
+                syncLiveEngineViews()
+                showLiveFeedback("已切到云端识别")
+            }
+        }
+    }
+
+    private fun effectiveEngine(): AsrEngine {
+        val saved = VoicePrefs.engine(this)
+        return if (saved == AsrEngine.Local && !LocalModelManager.isReady(this)) AsrEngine.Cloud else saved
+    }
+
+    private fun syncLiveEngineViews() {
+        val engine = effectiveEngine()
+        homeLiveCard?.setEngine(engine)
+        liveOverlay?.setEngine(engine)
+    }
+
+    private fun copyToClipboardWithToast(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("JackVoice", text))
+        showLiveFeedback("已复制")
+    }
+
+    private fun saveEntryAsMemo(
+        entryId: String,
+        text: String,
+    ) {
+        if (text.isBlank()) return
+        if (entryId.isNotEmpty() && VoiceSession.isEntryFiledAsMemo(entryId)) return
+        val saved = VoiceMemos.add(applicationContext, text)
+        if (saved == null) {
+            showLiveFeedback("写入待办失败")
+            return
+        }
+        VoiceSession.markEntryFiledAsMemo(entryId)
+        runCatching { VoiceMemosSyncManager.onLocalChange(applicationContext) }
+        homeLiveCard?.refreshMemoBadge()
+        if (entryId.isNotEmpty()) liveOverlay?.markBubbleFiledAsMemo(entryId)
+        if (currentTab == Tab.Home) refreshHomeMetrics()
+        showLiveFeedback("已记进待办")
+    }
+
+    private fun showLiveFeedback(message: String) {
+        val overlay = liveOverlay
+        if (overlay != null) {
+            overlay.onNotice(message)
+        } else {
+            toast(message)
+        }
+    }
+
+    private fun requestMicPermissionThen(startAfterGranted: Boolean) {
+        XXPermissions
+            .with(this)
+            .permission(Permission.RECORD_AUDIO)
+            .request(
+                object : OnPermissionCallback {
+                    override fun onGranted(
+                        permissions: MutableList<String>,
+                        allGranted: Boolean,
+                    ) {
+                        if (!allGranted) return
+                        runCatching { VoiceResidentService.ensure(this@JackVoiceActivity) }
+                        if (currentTab == Tab.Home) refreshHomeMetrics()
+                        if (startAfterGranted) startDictationFromApp()
+                    }
+
+                    override fun onDenied(
+                        permissions: MutableList<String>,
+                        doNotAskAgain: Boolean,
+                    ) {
+                        showLiveFeedback(
+                            if (doNotAskAgain) "请在系统设置里打开麦克风权限" else "需要麦克风权限才能开始说话",
+                        )
+                    }
+                },
+            )
     }
 
     private fun statusLine(): String {

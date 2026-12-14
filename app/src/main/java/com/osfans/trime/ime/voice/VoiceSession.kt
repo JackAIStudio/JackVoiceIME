@@ -43,6 +43,22 @@ data class VoicePreview(
 )
 
 /**
+ * 一轮听写最终落定后的结果快照，供首页实时卡片和全屏实时文字流界面展示。
+ *
+ * 文字和音频此时已经由 [VoiceEngine] 落进 [VoiceHistory]；[filedAsMemo] 标明这一轮
+ * 是否已按规则自动记进待办，界面据此直接显示「已记待办」，避免用户重复点击。
+ */
+data class VoiceFinalResult(
+    val entryId: String,
+    val text: String,
+    val atMillis: Long,
+    val durationMs: Long,
+    val origin: VoiceOrigin,
+    val stopSource: VoiceStopSource,
+    val filedAsMemo: Boolean,
+)
+
+/**
  * 听写会话：**与键盘模块无关的常驻服务**。
  *
  * 以前录音、识别、上屏都挂在 [VoiceWindow] 上，切到拼音 / EN 时窗口 detach，
@@ -82,6 +98,15 @@ object VoiceSession : VoiceEngine.Listener {
 
         /** 一行提示（识别失败 / 结果已就绪等）。 */
         fun onVoiceNotice(text: String) {}
+
+        /** 一轮听写终稿落定（已存历史，落点规则也已执行完毕）。 */
+        fun onVoiceFinal(result: VoiceFinalResult) {}
+    }
+
+    init {
+        // 会话是进程级单例，即使输入法服务尚未绑定（例如刚冷启动直接进 App 首页或点通知栏），
+        // 也必须接住引擎回调，否则实时文字、波形和终稿都会静默丢失。
+        VoiceEngine.setListener(this)
     }
 
     private var service: TrimeInputMethodService? = null
@@ -158,8 +183,10 @@ object VoiceSession : VoiceEngine.Listener {
         if (state == VoiceState.Idle && captureHost == null) return
         Timber.w("会话状态残留（state=$state），引擎已空闲，摆正为空闲")
         state = VoiceState.Idle
+        lastPartial = ""
         captureHost = null
         pendingProbe = null
+        origin = null
         notifyState()
     }
 
@@ -266,6 +293,34 @@ object VoiceSession : VoiceEngine.Listener {
     @Volatile
     private var origin: VoiceOrigin? = null
 
+    /** 当前这一轮的发起来源，供界面提示（如通知栏发起时提示完成后自动进待办）。 */
+    val currentOrigin: VoiceOrigin? get() = origin
+
+    /** 当前录音开始的墙上时间戳（毫秒），没在录时为 0；与通知栏秒表同源。 */
+    val startedAtMillis: Long get() = VoiceEngine.startedAtMillis
+
+    /** 这一轮已经收到的实时字数（供整理文字中展示进度）。 */
+    val partialLength: Int get() = maxOf(VoiceEngine.partialLength, lastPartial.length)
+
+    /** 最近一轮成功识别并落定的结果，供首页实时卡片展示刚说完的文字。 */
+    @Volatile
+    var lastFinal: VoiceFinalResult? = null
+        private set
+
+    /** 本次进程中已经记进待办的历史条目 id（自动记入 + 手动点击），用于防重和状态展示。 */
+    private val filedMemoEntryIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+
+    fun isEntryFiledAsMemo(entryId: String): Boolean = entryId.isNotEmpty() && entryId in filedMemoEntryIds
+
+    fun markEntryFiledAsMemo(entryId: String) {
+        if (entryId.isEmpty()) return
+        filedMemoEntryIds += entryId
+        val latest = lastFinal
+        if (latest != null && latest.entryId == entryId && !latest.filedAsMemo) {
+            lastFinal = latest.copy(filedAsMemo = true)
+        }
+    }
+
     /** 已识别、但因为用户在拼写 / 键盘收起而暂未上屏的文本。 */
     private val pending = StringBuilder()
 
@@ -295,41 +350,47 @@ object VoiceSession : VoiceEngine.Listener {
     /**
      * 输入法服务销毁。
      *
-     * **必须把前台服务也停掉**：只取消引擎的话，麦克风前台服务还活着，
-     * 通知栏里那条「正在聆听」就一直挂着——用户明明早说完了。
+     * 如果当前正在进行的是面板发起的听写，必须把前台服务也一起收尾，
+     * 免得通知栏里永远挂着「正在聆听」。
+     *
+     * 但如果当前正在进行的是 App 首页或通知栏发起的听写，不能因为后台输入法服务
+     * 被系统回收就把它掐断，也不清掉 [JackVoiceActivity] 等外部监听者或引擎监听。
      */
     fun unbind() {
         val svc = service
         service = null
-        VoiceEngine.setListener(null)
-        if (VoiceEngine.isRecording || VoiceEngine.isWaitingFinal) {
-            // 输入法服务销毁了，但**这一轮的声音还得留住**。
-            //
-            // 以前这里调 VoiceEngine.cancel()：abort() 删掉写了一半的 WAV，
-            // 连「进程被杀还能救回来」的那层兜底都绕过了——切换输入法、
-            // 系统回收输入法，用户刚说的话就这么没了。
-            // 现在走 finishNow()：收 WAV、有字就落历史，界面上没人接也无所谓，
-            // 文字会留在记录里，用户回历史页能看见、能重新识别。
-            VoiceEngine.finishNow()
+        val activeFromExternal =
+            (VoiceEngine.isRecording || VoiceEngine.isWaitingFinal || pendingStart != null) &&
+                (origin == VoiceOrigin.App || origin == VoiceOrigin.Notification)
+        if (!activeFromExternal) {
+            if (VoiceEngine.isRecording || VoiceEngine.isWaitingFinal) {
+                // 输入法服务销毁了，但**这一轮的声音还得留住**。
+                //
+                // 以前这里调 VoiceEngine.cancel()：abort() 删掉写了一半的 WAV，
+                // 连「进程被杀还能救回来」的那层兜底都绕过了——切换输入法、
+                // 系统回收输入法，用户刚说的话就这么没了。
+                // 现在走 finishNow()：收 WAV、有字就落历史，界面上没人接也无所谓，
+                // 文字会留在记录里，用户回历史页能看见、能重新识别。
+                VoiceEngine.finishNow()
+            }
+            // 同一条收尾路径：停录音、停前台服务、还音频。
+            finishCapture(svc)
+            state = VoiceState.Idle
+            lastPartial = ""
+            asrDegraded = false
+            micBlocked = null
+            asrNotice = ""
+            // 这一轮已经结束，发起来源跟着清掉：留着它，下一次检查会读到上一轮的结论。
+            origin = null
         }
-        // 同一条收尾路径：停录音、停前台服务、还音频。
-        finishCapture(svc)
-        state = VoiceState.Idle
-        lastPartial = ""
-        asrDegraded = false
-        micBlocked = null
-        asrNotice = ""
         pending.setLength(0)
         inMemoryRetryId = null
-        // 输入法都没了，正在跑的那条转写也没人接结果：连进度标记一起清掉。
+        // 输入法都没了，面板里正在跑的那条转写也没人接结果：连进度标记一起清掉。
         disarmRetryWatchdog()
         retryingEntryId = null
         preview = null
-        // 这一轮已经结束，发起来源跟着清掉：留着它，下一次检查会读到上一轮的结论。
-        origin = null
         // 转写任务本身也要掐掉，否则它跑完还会回调一个已经销毁的 svc。
         runCatching { VoiceTranscriber.cancel() }
-        listeners.clear()
     }
 
     fun addListener(listener: Listener) {
@@ -363,6 +424,8 @@ object VoiceSession : VoiceEngine.Listener {
         origin: VoiceOrigin = VoiceOrigin.Panel,
     ): Boolean {
         val svc = host ?: return false
+        // 兜底确保引擎监听始终指着会话单例（冷启动直接从首页或通知栏开录时 bind 可能还没走过）。
+        VoiceEngine.setListener(this)
         // 已经有一轮在等前台服务起来：再点一下别再拉一次，否则会重复开录。
         if (pendingStart != null) return false
         // 界面状态偶尔会和引擎错开一拍：以引擎为准，别把正在录的那一轮掐掉。
@@ -384,8 +447,13 @@ object VoiceSession : VoiceEngine.Listener {
         flushPending(force = true)
         // 预览卡片还开着就开始新录音：用户显然已经不要那段字了。
         preview = null
-        // 新一轮从面板开始，别继承上一轮「通知栏停的」那个意图。
-        stopSource = VoiceStopSource.Panel
+        // 新一轮的默认结束来源跟随发起来源，防止服务端自动结束时把 App/通知栏的录音误判成面板插字。
+        stopSource =
+            when (origin) {
+                VoiceOrigin.Panel -> VoiceStopSource.Panel
+                VoiceOrigin.Notification -> VoiceStopSource.Notification
+                VoiceOrigin.App -> VoiceStopSource.App
+            }
         // 发起来源整轮不变：中途谁按的停是另一件事（[stopSource]），
         // 别让一次点击把「这一轮本来是从通知栏起的」抹掉。
         this.origin = origin
@@ -545,7 +613,8 @@ object VoiceSession : VoiceEngine.Listener {
      * 曾经有过一个 abandon()（长按麦克风），后来也删掉了——录音开始之后，
      * 该不该留这段声音不该由一个手势来回答。
      */
-    fun finishNow() {
+    fun finishNow(source: VoiceStopSource? = null) {
+        source?.let { stopSource = it }
         val ctx = service ?: captureHost
         // 先让引擎交卷：它会走 finish() → archive()，把音频安置好、
         // 有字就把文字回调过来（onFinal 里会再走一次 finishCapture）。
@@ -558,6 +627,7 @@ object VoiceSession : VoiceEngine.Listener {
         if (state != VoiceState.Idle) {
             state = VoiceState.Idle
             lastPartial = ""
+            origin = null
             notifyState()
         }
         finishCapture(ctx)
@@ -643,14 +713,19 @@ object VoiceSession : VoiceEngine.Listener {
 
     override fun onFinal(text: String) {
         val svc = service
-        // 收尾要用「这一轮是谁开的」：从通知栏录的那一轮，键盘没展开、
-        // 输入法服务不存在，但结果仍然要落到剪贴板上，不能像以前那样直接丢掉。
+        // 收尾要用「这一轮是谁开的」：从通知栏或 App 录的那一轮，键盘没展开、
+        // 输入法服务不存在，但结果仍然要落到剪贴板或实时界面，不能丢掉。
         val host = svc ?: captureHost
+        val from = origin ?: VoiceOrigin.Panel
+        val stoppedBy = stopSource
+        val entryId = VoiceEngine.lastCompletedEntryId
+        val durationMs = VoiceEngine.lastCompletedDurationMs
         lastPartial = ""
         state = VoiceState.Idle
         asrDegraded = false
         micBlocked = null
         asrNotice = ""
+        origin = null
         // 终稿到达 = 这一轮结束。**必须在这里收掉前台服务**：
         // 以前只有 stop() / cancel() 会收，而引擎自己走完（终稿、出错、超时兜底）
         // 时没人管，于是麦克风前台服务一直挂着、通知栏那条「正在聆听」再也不走。
@@ -665,8 +740,21 @@ object VoiceSession : VoiceEngine.Listener {
         if (text.isBlank()) return
         // 替换词和标点已经在 VoiceEngine.finish 里处理过，这里只负责落点。
         // 注意：**文字和音频此时已经写进历史**（VoiceEngine.archive），
-        // 下面无论插入还是复制，都不影响那条记录。
-        deliver(text, stopSource, host)
+        // 下面无论插入、复制还是留在 App，都不影响那条记录。
+        val filed = deliver(text, stoppedBy, from, host)
+        if (filed && entryId.isNotEmpty()) filedMemoEntryIds += entryId
+        val finalResult =
+            VoiceFinalResult(
+                entryId = entryId,
+                text = text,
+                atMillis = System.currentTimeMillis(),
+                durationMs = durationMs,
+                origin = from,
+                stopSource = stoppedBy,
+                filedAsMemo = filed,
+            )
+        lastFinal = finalResult
+        activeListeners().forEach { it.onVoiceFinal(finalResult) }
     }
 
     override fun onError(message: String) {
@@ -675,6 +763,7 @@ object VoiceSession : VoiceEngine.Listener {
         asrDegraded = false
         micBlocked = null
         asrNotice = ""
+        origin = null
         // 出错同样是「这一轮结束了」：前台服务不该比录音活得久。
         finishCapture(service ?: captureHost)
         notifyState()
@@ -741,9 +830,10 @@ object VoiceSession : VoiceEngine.Listener {
         asrDegraded = false
         micBlocked = null
         asrNotice = ""
+        origin = null
         inMemoryRetryId = entryId
         // 同样要收掉前台服务：这一轮已经结束，只是没转出字而已。
-        finishCapture(service)
+        finishCapture(service ?: captureHost)
         notifyState()
         activeListeners().forEach { it.onVoiceNotice("$message，可重新识别") }
     }
@@ -976,33 +1066,37 @@ object VoiceSession : VoiceEngine.Listener {
     private fun deliver(
         text: String,
         source: VoiceStopSource,
+        from: VoiceOrigin,
         host: Context,
-    ) {
-        // 先记账。两头都在通知栏的一轮 = 用户在外面想起来一件事，
+    ): Boolean {
+        // 先记账。从通知栏起头且没回到键盘面板插字的一轮 = 用户在外面想起来一件事，
         // 这条要先落盘，后面插不插、复制不复制都不影响它。
-        val filed = fileAsMemoIfNeeded(text, source, host)
+        val filed = fileAsMemoIfNeeded(text, source, from, host)
 
         val svc = service
-        // 没有输入法 = 没有任何输入框可插（键盘根本没展开），只能复制。
-        // 这与 [VoiceDelivery.resolve] 里「targetReady=false → Copy」是同一条结论，
-        // 只是这里连「问一句目标在不在」的对象都没有。
-        if (svc == null) {
-            copyToClipboard(host, text, filed)
-            return
-        }
-        if (source == VoiceStopSource.Panel && svc.currentComposingText.isNotEmpty()) {
+        if (svc != null && source == VoiceStopSource.Panel && svc.currentComposingText.isNotEmpty()) {
             val firstPending = pending.isEmpty()
             pending.append(text)
             if (firstPending) {
                 activeListeners().forEach { it.onVoiceStateChanged(state) }
                 toast(if (filed) "已记进待办，打完这行自动插入" else "语音已识别，打完这行自动插入")
             }
-            return
+            return filed
         }
-        when (VoiceDelivery.resolve(source, svc.isVoiceTargetReady(), origin ?: VoiceOrigin.Panel)) {
-            VoiceDelivery.Insert -> commit(text, svc)
+        when (VoiceDelivery.resolve(source, svc?.isVoiceTargetReady() == true, from)) {
+            VoiceDelivery.Insert -> {
+                if (svc != null) commit(text, svc) else copyToClipboard(host, text, filed)
+            }
+
             VoiceDelivery.Copy -> copyToClipboard(host, text, filed)
+
+            VoiceDelivery.Stay -> {
+                // 文字已留在 App 实时听写界面供查看与手动复制，不自动插字也不覆盖剪贴板。
+                // 若本轮原本从通知栏起头且已自动记进待办，给一句轻提示，界面气泡也会标「已记待办」。
+                if (filed) toast("已记进待办", host)
+            }
         }
+        return filed
     }
 
     /**
@@ -1017,10 +1111,10 @@ object VoiceSession : VoiceEngine.Listener {
     private fun fileAsMemoIfNeeded(
         text: String,
         source: VoiceStopSource,
+        from: VoiceOrigin,
         host: Context,
     ): Boolean {
-        val from = origin ?: VoiceOrigin.Panel
-        // 这一行是排查用的：待办只在「两头都在通知栏」时出现，用户看不到判定过程，
+        // 这一行是排查用的：待办只在「通知栏发起且未切回面板」时出现，用户看不到判定过程，
         // 出了「明明从通知栏说的却没记上」这类问题时，日志里至少要能看出
         // 发起来源和结束来源各是什么。
         val should = VoiceDelivery.shouldFileAsMemo(from, source, text.isNotBlank())

@@ -184,6 +184,15 @@ object VoiceEngine {
     var failedEntryId: String = ""
         private set
 
+    /** 最近一轮成功落进历史记录的条目 id 与时长，供会话广播给 App 实时界面。 */
+    @Volatile
+    var lastCompletedEntryId: String = ""
+        private set
+
+    @Volatile
+    var lastCompletedDurationMs: Long = 0L
+        private set
+
     /** 这一轮有没有存到音频。事件收尾后可能已经没了，只适合在录音/处理中问。 */
     val hasAudio: Boolean get() = audio != null || entryId.isNotEmpty()
 
@@ -236,6 +245,8 @@ object VoiceEngine {
         isWaitingFinal = false
         stoppedArtifact = null
         failedEntryId = ""
+        lastCompletedEntryId = ""
+        lastCompletedDurationMs = 0L
         asrError = null
         engine = selected
 
@@ -583,6 +594,8 @@ object VoiceEngine {
                 finalText.isNotEmpty() -> {
                     if (artifact != null) VoiceHistory.attachAudio(appContext, id, artifact)
                     VoiceHistory.markCompleted(appContext, id, finalText, durationMs)
+                    lastCompletedEntryId = id
+                    lastCompletedDurationMs = if (durationMs > 0) durationMs else artifact?.durationMs ?: 0L
                 }
 
                 artifact != null -> {

@@ -54,6 +54,7 @@ class VoiceResidentReceiver : BroadcastReceiver() {
                 val stop =
                     when (intent.getStringExtra(EXTRA_STOP)) {
                         "panel" -> VoiceStopSource.Panel
+                        "app" -> VoiceStopSource.App
                         "interrupted" -> VoiceStopSource.Interrupted
                         else -> VoiceStopSource.Notification
                     }
@@ -61,6 +62,7 @@ class VoiceResidentReceiver : BroadcastReceiver() {
                 val origin =
                     when (intent.getStringExtra(EXTRA_ORIGIN)) {
                         "panel" -> VoiceOrigin.Panel
+                        "app" -> VoiceOrigin.App
                         "notification" -> VoiceOrigin.Notification
                         else -> null
                     }

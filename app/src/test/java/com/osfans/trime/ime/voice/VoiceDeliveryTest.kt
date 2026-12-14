@@ -47,6 +47,24 @@ class VoiceDeliveryTest :
             }
         }
 
+        Given("在 App 首页或全屏实时界面按停") {
+            Then("光标在也留在实时界面，不插不覆盖剪贴板") {
+                resolve(VoiceStopSource.App, targetReady = true) shouldBe VoiceDelivery.Stay
+            }
+
+            Then("光标不在也留在实时界面") {
+                resolve(VoiceStopSource.App, targetReady = false) shouldBe VoiceDelivery.Stay
+            }
+
+            Then("从通知栏起头但在 App 里看完实时文字点停，也留在界面") {
+                VoiceDelivery.resolve(
+                    VoiceStopSource.App,
+                    targetReady = true,
+                    origin = VoiceOrigin.Notification,
+                ) shouldBe VoiceDelivery.Stay
+            }
+        }
+
         Given("被外部打断（来电、引擎断开）") {
             Then("面板起头、有光标：照旧插进去") {
                 // 他本来就守着这个输入框，电话挂断不是他的错，字该落在原地。
@@ -59,6 +77,14 @@ class VoiceDeliveryTest :
                     VoiceStopSource.Interrupted,
                     targetReady = true,
                     origin = VoiceOrigin.Notification,
+                ) shouldBe VoiceDelivery.Copy
+            }
+
+            Then("App 首页起头、有光标也不插，只复制") {
+                VoiceDelivery.resolve(
+                    VoiceStopSource.Interrupted,
+                    targetReady = true,
+                    origin = VoiceOrigin.App,
                 ) shouldBe VoiceDelivery.Copy
             }
         }
@@ -95,6 +121,26 @@ class VoiceMemoFilingTest :
             }
         }
 
+        Given("通知栏起头，用户在 App 实时界面按停") {
+            Then("沿用通知栏进待办规则") {
+                file(VoiceOrigin.Notification, VoiceStopSource.App) shouldBe true
+            }
+        }
+
+        Given("App 首页起头") {
+            Then("App 结束：不自动进待办，界面给手动「记为待办」按钮") {
+                file(VoiceOrigin.App, VoiceStopSource.App) shouldBe false
+            }
+
+            Then("通知栏结束也不自动进待办") {
+                file(VoiceOrigin.App, VoiceStopSource.Notification) shouldBe false
+            }
+
+            Then("中途被打断也不自动进待办") {
+                file(VoiceOrigin.App, VoiceStopSource.Interrupted) shouldBe false
+            }
+        }
+
         Given("面板起头") {
             Then("面板结束：不记，那是正常及时输入") {
                 file(VoiceOrigin.Panel, VoiceStopSource.Panel) shouldBe false
@@ -102,6 +148,10 @@ class VoiceMemoFilingTest :
 
             Then("半路拉通知栏按停也不记，只是顺手") {
                 file(VoiceOrigin.Panel, VoiceStopSource.Notification) shouldBe false
+            }
+
+            Then("切回 App 点停也不记") {
+                file(VoiceOrigin.Panel, VoiceStopSource.App) shouldBe false
             }
         }
 
