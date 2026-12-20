@@ -206,14 +206,15 @@ q w e r t y u i o p        ← 按键
 
 | 位置 | 做什么 |
 |---|---|
-| `VoiceAudio` | 16k/16bit/单声道 WAV 写入器。44 字节头先占位，每块 PCM 直接 `RandomAccessFile` 写进去（不经用户态缓冲，进程被杀也留得住），收尾回填长度。录到一半中断留下 `.part`，下次启动 `recoverInterrupted` 修好并交给 `VoiceHistory.adoptOrphans` 补一条失败记录 |
-| `VoiceHistory` | 记录状态机：`recording → transcribing → completed / failed / no_network / empty`。**先建记录再谈识别**——失败的那条也留在历史里，带音频路径 |
-| `VoiceEngine` | 同一块 PCM 走两条路：写盘 + 喂识别。写盘失败不拖累识别；`cancel()`（用户明确不要）是**唯一**会删音频的路径 |
-| `VoiceTranscriber` | 把已存的 PCM 重新送进识别。云端仍是 3200 字节一块、10ms 间隔的流式回放；本地则直接走 `LocalAsrEngine.transcribe`，不建 WebSocket |
+| `VoiceAudio` | 16k/16bit/单声道 WAV 写入器。44 字节头先占位，每块 PCM 直接 `RandomAccessFile` 写进去（不经用户态缓冲，进程被杀也留得住），同时支持录音中按偏移 `readPcmSlice` 供云端追赶补传，收尾回填长度。录到一半中断留下 `.part`，下次启动 `recoverInterrupted` 修好并交给 `VoiceHistory.adoptOrphans` 补一条失败记录 |
+| `VoiceHistory` | 记录状态机：`recording → transcribing → completed / failed / no_network / empty`。**先建记录再谈识别**——失败的那条也留在历史里，带音频路径。`canRetry` 只统计待补救失败条数（驱动键盘刷新键与顶部提醒），而 `canRetranscribe` 对**每一条带本地录音的记录（含已完成、失败、空）均开放**，并在已完成条目重转失败时保护原有文字不被覆盖 |
+| `VoiceEngine` | 录音永远先落盘 WAV，云端通过偏移游标泵（`CloudStreamPolicy`）按 64KB 字节背压发送，绝不因弱网静默丢帧；中途断网立刻清空半截流式缓存避免残文误上屏，网络恢复自动从偏移 0 快进追赶上传完整录音 |
+| `VoiceTranscriber` | 按偏移流式读取已存 WAV 重新送进识别（不整段装箱进堆）。云端按字节窗口控速回放并上报上传进度；本地走 `LocalAsrEngine.transcribe`，不建 WebSocket |
+| `VoiceAutoRetryManager` | 弱网/高铁离线自动补传调度器：仅在有 `NoNetwork` 待补录条目时注册系统网络监听（队列空即反注册、平时零耗电），网络恢复防抖后自动云端补传、更新历史与待办，并在面板空闲时弹预览卡或发静默回执通知 |
 
-**不做自动重试。** 手机上只在用户点的时候跑：语音面板上那颗小圆刷新按钮
-（`ic_baseline_refresh_reversed_24`，40dp）、历史页里的「重新转写」。
-服务端明确说这段没人说话（`empty`）之后按钮就收起来，别让人反复点同一个空结果。
+**历史页性能优化（`HistoryPageView` + `HistoryListModel`）**：历史页使用 `RecyclerView` + `DiffUtil` 原地增量更新，只构建首屏可见的 5–8 张卡片，避免 500 条记录一次性创建数千 View 阻塞主线程；录音总占用体积移到 `Dispatchers.IO` 异步统计；播放进度和重转进度均按 `entryId` 做 O(1) 定向 payload 局部刷新，不重建页面、不丢滚动位置。
+
+**每一条带录音的历史记录都支持「重新转写」**：不仅是失败/断网条目，已经转出文字的条目（如换云端/本地引擎重跑或更新热词后精修）以及曾判空条目，只要本地 WAV 还在都能随时手动重转；对原本已有正文的条目，如果重转失败，完整保留原文字与 `Completed` 状态。键盘语音面板上的快捷刷新键则继续只针对待补救条目（`canRetry`），避免日常成功录音后常驻干扰。
 
 **但重识别必须有兜底。** 它可能卡在等一个永远不来的 WebSocket 终稿，面板不能
 只挂一句「正在重新识别…」：
@@ -338,28 +339,30 @@ q w e r t y u i o p        ← 按键
 （实测踩过两次，历史里多了两条空录音）。放进键区就天然避开这块画布，
 并且录音 / 处理中底栏整体收起时它也一起消失。
 
-## 识别会断，录音不会
+## 识别会断，录音不会；网络恢复即自动补传
 
-**麦克风与网络解耦。** 这是 `VoiceEngine` 最要紧的一条约定，也是踩过的坑：
-
-以前识别连接一失败就走 `finishWithError`，顺手把录音也收了。用户正说着话，
-地铁进隧道、VPN 抖一下，屏幕直接弹「识别失败：connection closed」，
-后面说的话一个字都没录下来，连重试的音频都没有。这完全说不过去：
-麦克风是本地的，网络是外部的，外部的坏了不该把本地的也停掉。
-
-现在连接断掉只做一件事：把 `asr` 置空、记下 `asrError`，**录音继续**。
+**麦克风与网络彻底解耦，本地 WAV 即缓冲队列。** 在高铁/动车过隧道、基站切换等弱网场景下，录音始终无间断写盘，云端链路通过偏移游标 + 背压 + 自动重连追赶与停录后联网自动补传闭环：
 
 ```
-连接断了 / 一开始就没网 → 录音照常 → 停下 → 音频落盘 → 历史里留一条可重试的记录
-                                             → 用户点刷新键 / 历史页「重新转写」
+开录/录音中断网 → 录音照常写盘（本地缓冲）→ 监听网络恢复 + 退避重连
+   ├── 录音中途恢复网络 → 自动建连 → 从偏移 0 快进补传完整录音 → 无缝恢复实时出字
+   ├── 停录那一刻已有网络 → 自动用完整 WAV 补传一次 → 直接出终稿上屏
+   └── 停录时仍彻底无网 → 立即优雅落盘（NoNetwork）→ 入 VoiceAutoRetryManager 队列
+                             → 出隧道网络恢复后自动补转写 → 刷新历史 + 预览卡/静默通知
 ```
+
+踩过的两个弱网隐蔽大坑（均已根治）：
+1. **OkHttp `WebSocket.queueSize()` 单位是字节而非帧数**：以前把 `64` 当帧数上限，弱网下只要 1 帧（~2KB）在途就超限，后续录音被静默丢弃；现已统一按字节背压（`MAX_QUEUED_BYTES = 512KB`、发送窗口 `64KB`），并启用进程复用 `OkHttpClient` 与 15s WebSocket 心跳保活。
+2. **断流后残缺一遍文本绝不能当终稿上屏**：以前中途断网只清空了面板预览却没清 `VoiceEngine.result`，停录时把断网前的前半截文字当成 `Completed` 上屏、丢失后半段。现在断流立刻清空流式缓存，只有健康连接送完 100% 音频并发送末包后，才允许使用一遍结果兜底（`CloudStreamPolicy.canUsePartialFallback`）。
 
 | 位置 | 做什么 |
 |---|---|
-| `VoiceNetwork` | 开录前问一句「现在有网吗」。没网就不建连，省掉十秒注定失败的连接超时——那十秒里用户说的话会一句不剩。它**不是**安全闸门：判为有网、实际连不上（VPN 半死、DNS 挂了）照样会发生，由下面的降级路径接住 |
-| `VoiceEngine.onAsrBroken` | 识别线断了：只停识别，`asrError` 记下原因，录音不动。回调 `onAsrDegraded` 让界面把「正在聆听」换成「先录着」 |
-| `VoiceEngine.stopRecording` | 停下时如果根本没有识别连接（`asr == null && asrError != null`），不必空等三秒终稿，直接收尾把音频安置成可重试 |
-| `VoiceFailure` | 纯字符串判定：网络类 / 鉴权类 / 其余。`connection closed` 这种原始异常不再甩到用户脸上。`describe` 用于当场提示，`describeForHistory` 用于事后回看（「当时网络断了」） |
+| `VoiceNetwork` | `isOnline` 探测 + `observeAvailable` 边缘触发网络恢复监听：带 `TRANSPORT_VPN` 时要求必须具备底层物理传输（蜂窝/Wi-Fi 等），避免 Clash 等常驻 VPN 在高铁隧道无信号时上报空壳假在线 |
+| `VolcAsrClient` | 复用共享 `OkHttpClient`（15s ping 保活、断连重试）、全锁线程安全、按字节背压、空终稿不再吞包 |
+| `CloudStreamPolicy` | 纯逻辑弱网策略：指数退避、动态停录上传预算、残缺防误判红线、上传进度计算 |
+| `VoiceEngine` | 基于 WAV 文件偏移的发送泵：断网继续本地缓冲、录音中途恢复网络自动重连从 0 追赶上传并回调 `onAsrRecovered`、停录有网自动补传 |
+| `VoiceAutoRetryManager` | 持久化离线补传队列（单条上限 5 次、24 小时过期、遇鉴权错暂停），联网防抖后自动补转并安全交付 |
+| `VoiceFailure` | 纯字符串判定：网络类 / 鉴权类 / 其余。`connection closed` 这种原始异常不再甩到用户脸上 |
 | `VoiceSession.asrDegraded` | 状态机仍然只有 Idle / Recording / Thinking 三态——**网络好坏是它的注脚，不是第四个状态**。面板和通知栏读它换提示语 |
 
 **只有麦克风自己坏了才真的结束这一轮**（`finishWithError`），那种情况下也没有音频可以留。

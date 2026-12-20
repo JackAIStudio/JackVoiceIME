@@ -13,6 +13,7 @@ import java.io.File
 import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * 本地听写历史。存在应用私有目录里的一个 JSON 文件，不上云。
@@ -89,11 +90,35 @@ object VoiceHistory {
                 status != Status.Completed &&
                 status != Status.Empty
 
+        /**
+         * 历史页是否允许用户手动点击「重新转写」。
+         *
+         * 与 [canRetry] 分开：[canRetry] 只统计「还没转出字的失败录音」（驱动键盘快捷刷新键和顶部待补数）；
+         * 而只要本地录音还在、且当前不在录音或转写中，无论这条是已经出字（想换云端/本地引擎或新热词重跑）、
+         * 失败还是曾被判空，用户都可以随时手动重新转写。
+         */
+        val canRetranscribe: Boolean
+            get() = hasAudio &&
+                status != Status.Transcribing &&
+                status != Status.Recording
+
         /** 上屏过的正文。失败条目没有文字，不当成一次有效听写。 */
         val hasText: Boolean get() = text.isNotBlank()
 
+        /**
+         * 这条记录本身已有有效正文：对它重新转写失败时，必须保留原有文字与 Completed 状态，
+         * 绝不能因为本次网络不好把原本好好的记录覆盖成失败态。
+         */
+        val preservesTextOnRetryFailure: Boolean
+            get() = status == Status.Completed && hasText
+
         val failed: Boolean
             get() = status == Status.Failed || status == Status.NoNetwork
+    }
+
+    /** 历史记录发生新增、状态更新、删除或清空时的监听；调用线程不确定，UI 自行切主线程。 */
+    fun interface Listener {
+        fun onHistoryChanged()
     }
 
     private const val FILE_NAME = "voice_history.json"
@@ -134,9 +159,30 @@ object VoiceHistory {
             message.contains("没听到声音")
 
     private val cache = CopyOnWriteArrayList<Entry>()
+    private val indexById = HashMap<String, Entry>()
+    private val listeners = CopyOnWriteArraySet<Listener>()
 
     @Volatile
     private var loaded = false
+
+    fun addListener(listener: Listener) {
+        listeners += listener
+    }
+
+    fun removeListener(listener: Listener) {
+        listeners -= listener
+    }
+
+    private fun notifyChanged() {
+        listeners.forEach { listener ->
+            runCatching { listener.onHistoryChanged() }
+        }
+    }
+
+    private fun rebuildIndexLocked() {
+        indexById.clear()
+        cache.forEach { indexById[it.id] = it }
+    }
 
     // ── 读 ──────────────────────────────────────────────────────────────
 
@@ -152,7 +198,7 @@ object VoiceHistory {
         id: String,
     ): Entry? {
         ensureLoaded(ctx)
-        return cache.firstOrNull { it.id == id }
+        return indexById[id]
     }
 
     /** 待补转写的条目（有音频、失败了）。不自动跑，只给界面显示数量。 */
@@ -171,33 +217,35 @@ object VoiceHistory {
     // ── 写 ──────────────────────────────────────────────────────────────
 
     /** 录音一开始就建条目，**先落一条记录再谈识别**。 */
-    @Synchronized
     fun begin(
         ctx: Context,
         id: String = UUID.randomUUID().toString(),
         atMillis: Long = System.currentTimeMillis(),
     ): String {
-        ensureLoaded(ctx)
-        cache.add(
-            0,
-            Entry(
-                id = id,
-                text = "",
-                atMillis = atMillis,
-                durationMs = 0L,
-                status = Status.Recording,
-            ),
-        )
-        while (cache.size > MAX_ENTRIES) {
-            val dropped = cache.removeAt(cache.size - 1)
-            dropped.fileName?.let { VoiceAudio.delete(ctx, it) }
+        synchronized(this) {
+            ensureLoaded(ctx)
+            val created =
+                Entry(
+                    id = id,
+                    text = "",
+                    atMillis = atMillis,
+                    durationMs = 0L,
+                    status = Status.Recording,
+                )
+            cache.add(0, created)
+            indexById[created.id] = created
+            while (cache.size > MAX_ENTRIES) {
+                val dropped = cache.removeAt(cache.size - 1)
+                indexById.remove(dropped.id)
+                dropped.fileName?.let { VoiceAudio.delete(ctx, it) }
+            }
+            persist(ctx)
         }
-        persist(ctx)
+        notifyChanged()
         return id
     }
 
     /** 音频收尾：挂上文件名和时长，进入「等识别」。 */
-    @Synchronized
     fun attachAudio(
         ctx: Context,
         id: String,
@@ -212,7 +260,6 @@ object VoiceHistory {
         }
     }
 
-    @Synchronized
     fun markTranscribing(
         ctx: Context,
         id: String,
@@ -220,7 +267,6 @@ object VoiceHistory {
         update(ctx, id) { it.copy(status = Status.Transcribing, error = "") }
     }
 
-    @Synchronized
     fun markCompleted(
         ctx: Context,
         id: String,
@@ -237,7 +283,6 @@ object VoiceHistory {
         }
     }
 
-    @Synchronized
     fun markFailed(
         ctx: Context,
         id: String,
@@ -259,23 +304,36 @@ object VoiceHistory {
     // 看到它、能点重新识别。删除只剩下 delete() 一个入口，由历史页那条
     // 「删除」按钮直接触发，是用户自己的动作。
 
-    @Synchronized
     fun delete(
         ctx: Context,
         entry: Entry,
     ) {
-        ensureLoaded(ctx)
-        entry.fileName?.let { VoiceAudio.delete(ctx, it) }
-        cache.remove(entry)
-        persist(ctx)
+        val removed =
+            synchronized(this) {
+                ensureLoaded(ctx)
+                entry.fileName?.let { VoiceAudio.delete(ctx, it) }
+                val idx = cache.indexOfFirst { it.id == entry.id }
+                if (idx >= 0) {
+                    cache.removeAt(idx)
+                    indexById.remove(entry.id)
+                    persist(ctx)
+                    true
+                } else {
+                    false
+                }
+            }
+        if (removed) notifyChanged()
     }
 
-    @Synchronized
     fun clear(ctx: Context) {
-        ensureLoaded(ctx)
-        cache.forEach { e -> e.fileName?.let { VoiceAudio.delete(ctx, it) } }
-        cache.clear()
-        persist(ctx)
+        synchronized(this) {
+            ensureLoaded(ctx)
+            cache.forEach { e -> e.fileName?.let { VoiceAudio.delete(ctx, it) } }
+            cache.clear()
+            indexById.clear()
+            persist(ctx)
+        }
+        notifyChanged()
     }
 
     /**
@@ -284,33 +342,37 @@ object VoiceHistory {
      * 库里已经有同名文件的条目就不重复建；剩下那些说明当时连记录都还没来得及写，
      * 补一条 [Status.Failed] 记录，让它出现在历史页里。
      */
-    @Synchronized
     fun adoptOrphans(
         ctx: Context,
         recovered: List<String>,
     ) {
         if (recovered.isEmpty()) return
-        ensureLoaded(ctx)
-        val known = cache.mapNotNull { it.fileName }.toSet()
-        var added = false
-        for (name in recovered) {
-            if (name in known) continue
-            val artifact = VoiceAudio.artifactFor(ctx, name) ?: continue
-            cache.add(
-                0,
-                Entry(
-                    id = UUID.randomUUID().toString(),
-                    text = "",
-                    atMillis = System.currentTimeMillis(),
-                    durationMs = artifact.durationMs,
-                    fileName = name,
-                    status = Status.Failed,
-                    error = "上次听写被中断",
-                ),
-            )
-            added = true
-        }
-        if (added) persist(ctx)
+        val added =
+            synchronized(this) {
+                ensureLoaded(ctx)
+                val known = cache.mapNotNull { it.fileName }.toSet()
+                var changed = false
+                for (name in recovered) {
+                    if (name in known) continue
+                    val artifact = VoiceAudio.artifactFor(ctx, name) ?: continue
+                    val orphan =
+                        Entry(
+                            id = UUID.randomUUID().toString(),
+                            text = "",
+                            atMillis = System.currentTimeMillis(),
+                            durationMs = artifact.durationMs,
+                            fileName = name,
+                            status = Status.Failed,
+                            error = "上次听写被中断",
+                        )
+                    cache.add(0, orphan)
+                    indexById[orphan.id] = orphan
+                    changed = true
+                }
+                if (changed) persist(ctx)
+                changed
+            }
+        if (added) notifyChanged()
     }
 
     private fun update(
@@ -318,11 +380,18 @@ object VoiceHistory {
         id: String,
         block: (Entry) -> Entry,
     ) {
-        ensureLoaded(ctx)
-        val index = cache.indexOfFirst { it.id == id }
-        if (index < 0) return
-        cache[index] = block(cache[index])
-        persist(ctx)
+        val changed =
+            synchronized(this) {
+                ensureLoaded(ctx)
+                val index = cache.indexOfFirst { it.id == id }
+                if (index < 0) return
+                val updated = block(cache[index])
+                cache[index] = updated
+                indexById[updated.id] = updated
+                persist(ctx)
+                true
+            }
+        if (changed) notifyChanged()
     }
 
     // ── 落盘 ────────────────────────────────────────────────────────────
@@ -395,6 +464,7 @@ object VoiceHistory {
                 )
             }
         }.onFailure { Timber.w(it, "读取听写历史失败") }
+        rebuildIndexLocked()
         if (repaired) {
             Timber.i("修正了历史记录里不可重试的状态（误判的 Empty / 中断的 Recording）")
             persist(ctx)

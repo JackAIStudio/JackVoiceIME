@@ -154,6 +154,7 @@ class VoiceWindow(di: DI) :
         GlossarySyncManager.onVoicePanelShown(context)
         // 用户明确回到面板：上一轮残留的识别结果该落就落，别一直排着。
         VoiceSession.flushPending(force = true)
+        VoiceAutoRetryManager.kick(context)
         syncRetryButton()
     }
 
@@ -296,6 +297,7 @@ class VoiceWindow(di: DI) :
                 VoicePrefs.setEngine(context, AsrEngine.Cloud)
                 panel?.setEngine(AsrEngine.Cloud)
                 panel?.showMessage("已切到云端识别")
+                VoiceAutoRetryManager.kick(context)
             }
         }
     }

@@ -168,15 +168,15 @@ internal object LiveDictationFormat {
                     )
 
                     asrDegraded -> LiveStatusText(
-                        title = "正在录音（离线）",
+                        title = "正在录音（本地缓冲）",
                         badge = badge,
                         placeholder =
                             if (asrNotice.isNotBlank()) {
-                                "${asrNotice}，先录着；说完后可在历史记录里重新转写。"
+                                "${asrNotice}，正在本地缓冲录音，网络恢复后自动追赶上传。"
                             } else {
-                                "网络没连上，先录着；说完后可在历史记录里重新转写。"
+                                "网络没连上，正在本地缓冲录音，网络恢复后自动追赶上传。"
                             },
-                        bottomHint = "录音会保存在本机，点击完成即可保存",
+                        bottomHint = "录音实时保存在本机，联网后会自动补转，也可点击完成",
                     )
 
                     else -> LiveStatusText(

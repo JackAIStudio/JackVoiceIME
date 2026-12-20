@@ -247,6 +247,8 @@ class VoiceCaptureService : Service() {
          */
         private const val COPIED_CHANNEL_ID = "jackvoice_copied"
         private const val COPIED_NOTIFICATION_ID = 0x4A44
+        /** 与录音（0x4A43）、复制回执（0x4A44）、常驻入口（0x4A45）错开，避免顶掉常驻前台通知。 */
+        private const val AUTO_RETRY_NOTIFICATION_ID = 0x4A46
 
         /** 复制回执里最多展示多少字；全文在历史页。 */
         private const val COPIED_PREVIEW_CHARS = 80
@@ -367,6 +369,50 @@ class VoiceCaptureService : Service() {
                     buildCopiedNotification(app, text, filed),
                 )
             }.onFailure { Timber.w(it, "发「已复制」通知失败") }
+        }
+
+        /**
+         * 弱网/高铁隧道离线录音在网络恢复后自动补转完成的静默回执，点击直达历史记录页。
+         */
+        fun notifyAutoRetranscribed(
+            ctx: Context,
+            text: String,
+            filedAsMemo: Boolean = false,
+        ) {
+            runCatching {
+                val app = ctx.applicationContext
+                ensureCopiedChannel(app)
+                val openIntent =
+                    PendingIntent.getActivity(
+                        app,
+                        3,
+                        Intent(app, com.osfans.trime.ui.jackvoice.JackVoiceActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            .putExtra(com.osfans.trime.ui.jackvoice.JackVoiceActivity.EXTRA_OPEN_HISTORY, true),
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                    )
+                val preview = VoiceNotificationText.latestSentence(text, COPIED_PREVIEW_CHARS)
+                val title =
+                    if (filedAsMemo) {
+                        "网络恢复，已自动转写并记进待办"
+                    } else {
+                        "网络恢复，已自动转写刚才的录音"
+                    }
+                val notification =
+                    NotificationCompat.Builder(app, COPIED_CHANNEL_ID)
+                        .setSmallIcon(R.drawable.ic_trime_status)
+                        .setContentTitle(title)
+                        .setContentText(preview.ifEmpty { "点击查看历史记录" })
+                        .setStyle(NotificationCompat.BigTextStyle().bigText(preview.ifEmpty { "点击查看历史记录" }))
+                        .setContentIntent(openIntent)
+                        .setAutoCancel(true)
+                        .setOngoing(false)
+                        .setOnlyAlertOnce(true)
+                        .setSilent(true)
+                        .setPriority(NotificationCompat.PRIORITY_LOW)
+                        .build()
+                notificationManager(app)?.notify(AUTO_RETRY_NOTIFICATION_ID, notification)
+            }.onFailure { Timber.w(it, "发「自动补转完成」通知失败") }
         }
 
         private fun buildCopiedNotification(

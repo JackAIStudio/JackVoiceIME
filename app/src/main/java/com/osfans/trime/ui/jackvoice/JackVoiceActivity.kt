@@ -52,6 +52,7 @@ import com.osfans.trime.ime.voice.QuickPhraseMatcher
 import com.osfans.trime.ime.voice.QuickPhrases
 import com.osfans.trime.ime.voice.VoiceAudio
 import com.osfans.trime.ime.voice.VoiceAudioPlayer
+import com.osfans.trime.ime.voice.VoiceAutoRetryManager
 import com.osfans.trime.ime.voice.VoiceDictionary
 import com.osfans.trime.ime.voice.VoiceFailure
 import com.osfans.trime.ime.voice.VoiceFinalResult
@@ -116,6 +117,14 @@ class JackVoiceActivity :
     private var homeLiveCard: HomeLiveCardView? = null
     private var homeMetricsContainer: LinearLayout? = null
 
+    /** 历史记录页基于 RecyclerView 的容器引用，所有更新都原地 DiffUtil 局部刷新，不重建、不跳顶。 */
+    private var historyPageView: HistoryPageView? = null
+    private var historyAudioBytesJob: Job? = null
+    private var cachedAudioBytes: Long? = null
+    private var cachedAudioBytesSig: String = ""
+    private var playingEntryId: String? = null
+    private var playingProgress: Float = 0f
+
     /** 全屏实时听写文字流界面，按需叠加在 [rootFrame] 顶层。 */
     private var liveOverlay: LiveDictationView? = null
     private var systemBarTopInset = 0
@@ -175,8 +184,8 @@ class JackVoiceActivity :
                     liveOverlay?.onFinal(result)
                     if (currentTab == Tab.Home) {
                         refreshHomeMetrics()
-                    } else if (currentTab == Tab.History && VoiceAudioPlayer.playingEntryId == null) {
-                        select(Tab.History)
+                    } else if (currentTab == Tab.History) {
+                        refreshHistoryPage()
                     } else if (currentTab == Tab.Memos && result.filedAsMemo) {
                         select(Tab.Memos)
                     }
@@ -218,6 +227,7 @@ class JackVoiceActivity :
 
     companion object {
         const val EXTRA_OPEN_PHRASES = "jackvoice_open_phrases"
+        const val EXTRA_OPEN_HISTORY = "jackvoice_open_history"
         private const val STATE_TAB = "jackvoice_tab"
         private const val STATE_DICTIONARY_TAB = "jackvoice_dictionary_tab"
         private const val STATE_LIVE_OPEN = "jackvoice_live_open"
@@ -245,6 +255,8 @@ class JackVoiceActivity :
         if (intent?.getBooleanExtra(EXTRA_OPEN_PHRASES, false) == true) {
             currentTab = Tab.Dictionary
             dictionaryTab = DictionaryTab.Phrases
+        } else if (intent?.getBooleanExtra(EXTRA_OPEN_HISTORY, false) == true) {
+            currentTab = Tab.History
         }
 
         val mainLayout =
@@ -321,6 +333,9 @@ class JackVoiceActivity :
             closeLiveDictation()
             dictionaryTab = DictionaryTab.Phrases
             select(Tab.Dictionary)
+        } else if (intent.getBooleanExtra(EXTRA_OPEN_HISTORY, false)) {
+            closeLiveDictation()
+            select(Tab.History)
         }
     }
 
@@ -336,9 +351,15 @@ class JackVoiceActivity :
         VoiceSession.reconcileIfStale()
         VoiceSession.addListener(voiceSessionListener)
         LocalModelManager.addListener(localModelListener)
+        VoiceHistory.addListener(historyListener)
+        VoiceAutoRetryManager.addListener(autoRetryListener)
+        VoiceTranscriber.addStateListener(transcriberStateListener)
         val engine = effectiveEngine()
         homeLiveCard?.syncFromSession(engine)
         liveOverlay?.bindAndRefresh(engine)
+        if (currentTab == Tab.History) {
+            refreshHistoryPage()
+        }
     }
 
     override fun onResume() {
@@ -346,6 +367,8 @@ class JackVoiceActivity :
         GlossarySyncManager.onForeground(this)
         // 待办也拉一次：Mac 上新建的、勾过状态的，回到这里就能看见。
         VoiceMemosSyncManager.onForeground(this)
+        // 弱网离线队列检查：出隧道回到前台时顺手补传。
+        VoiceAutoRetryManager.kick(this)
         syncTicker?.cancel()
         syncTicker = lifecycleScope.launch {
             while (true) {
@@ -375,6 +398,9 @@ class JackVoiceActivity :
     override fun onStop() {
         VoiceSession.removeListener(voiceSessionListener)
         LocalModelManager.removeListener(localModelListener)
+        VoiceHistory.removeListener(historyListener)
+        VoiceAutoRetryManager.removeListener(autoRetryListener)
+        VoiceTranscriber.removeStateListener(transcriberStateListener)
         super.onStop()
     }
 
@@ -440,6 +466,16 @@ class JackVoiceActivity :
         if (tab != Tab.Home) {
             homeLiveCard = null
             homeMetricsContainer = null
+        }
+        if (tab != Tab.History) {
+            historyPageView = null
+            historyAudioBytesJob?.cancel()
+            historyAudioBytesJob = null
+        }
+        // 已停留在历史记录页时，直接原地 DiffUtil 刷新，不重建 RecyclerView 也不丢滚动位置。
+        if (tab == Tab.History && currentTab == Tab.History && historyPageView != null) {
+            refreshHistoryPage()
+            return
         }
         currentTab = tab
         Tab.entries.forEachIndexed { i, t ->
@@ -751,6 +787,7 @@ class JackVoiceActivity :
                 pendingLocalSwitch = false
                 VoicePrefs.setEngine(this, AsrEngine.Cloud)
                 syncLiveEngineViews()
+                VoiceAutoRetryManager.kick(this)
                 showLiveFeedback("已切到云端识别")
             }
         }
@@ -866,16 +903,10 @@ class JackVoiceActivity :
 
     // ── 历史记录 ────────────────────────────────────────────────────────
 
-    /** 正在重新识别的那条（界面上只标它一个，别让用户猜是哪条）。 */
-    private var retryingEntryId: String? = null
-
     /**
      * 把识别回调切回主线程。
      *
-     * [VoiceTranscriber] 的回调来自 OkHttp 线程，而 [select] 直接增删 View——
-     * 在后台线程碰 View 要么抛 `CalledFromWrongThreadException`，
-     * 要么在「刚好没触发检查」的时候悄悄不刷新（实测就是后者：
-     * 文字已经写进历史，卡片却还停在「正在重新识别…」）。
+     * [VoiceTranscriber] 的回调来自 OkHttp 线程，而 UI 更新必须在主线程。
      */
     private fun onMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -885,15 +916,34 @@ class JackVoiceActivity :
         }
     }
 
-    /** 每条记录卡片上的播放/进度控件，播放器回调统一刷新它们。 */
-    private val playControls = mutableListOf<PlayControl>()
+    private val historyListener =
+        VoiceHistory.Listener {
+            onMain {
+                if (currentTab == Tab.History) {
+                    refreshHistoryPage()
+                } else if (currentTab == Tab.Home) {
+                    refreshHomeMetrics()
+                }
+            }
+        }
 
-    private class PlayControl(
-        val entryId: String,
-        val icon: android.widget.ImageView,
-        val progress: android.widget.ProgressBar,
-        val duration: TextView,
-    )
+    private val autoRetryListener =
+        VoiceAutoRetryManager.Listener {
+            onMain {
+                if (currentTab == Tab.History) {
+                    refreshHistoryPage()
+                }
+            }
+        }
+
+    private val transcriberStateListener =
+        VoiceTranscriber.StateListener { busyEntryId, progress ->
+            onMain {
+                if (currentTab == Tab.History) {
+                    historyPageView?.updateRetrying(busyEntryId, progress)
+                }
+            }
+        }
 
     private val audioPlayerListener =
         object : VoiceAudioPlayer.Listener {
@@ -901,310 +951,137 @@ class JackVoiceActivity :
                 playingEntryId: String?,
                 progress: Float,
             ) {
-                val ctx = this@JackVoiceActivity
-                playControls.forEach { c ->
-                    val playing = c.entryId == playingEntryId
-                    c.icon.setImageResource(
-                        if (playing) R.drawable.ic_baseline_pause_24 else R.drawable.ic_baseline_play_arrow_24,
-                    )
-                    c.icon.setColorFilter(if (playing) Jv.ACCENT else Jv.TEXT2)
-                    c.progress.progress = (progress * 1000).toInt()
-                    c.progress.visibility = if (playing) View.VISIBLE else View.GONE
-                    val entry = VoiceHistory.find(ctx, c.entryId)
-                    val ms = entry?.durationMs ?: 0L
-                    c.duration.text =
-                        if (playing) {
-                            String.format(Locale.CHINA, "%d:%02d", (ms * progress / 1000).toInt() / 60, (ms * progress / 1000).toInt() % 60)
-                        } else {
-                            formatSeconds(ms)
-                        }
-                }
+                this@JackVoiceActivity.playingEntryId = playingEntryId
+                this@JackVoiceActivity.playingProgress = progress
+                historyPageView?.updatePlayback(playingEntryId, progress)
             }
         }
-
-    private fun formatSeconds(ms: Long): String {
-        if (ms <= 0) return ""
-        val total = (ms / 1000).coerceAtLeast(1).toInt()
-        return if (total >= 60) "${total / 60}:${String.format(Locale.CHINA, "%02d", total % 60)}" else "${total}s"
-    }
 
     private fun historyPage(): View {
-        playControls.clear()
-        val col = Jv.column(this)
-        col.addView(Jv.pageTitle(this, "历史记录"))
-
-        val all = VoiceHistory.list(this)
-        val pending = all.count { it.canRetry }
-        val recorded = all.count { it.hasAudio }
-
-        // 顶部只留一句最有用的：有多少条还没转出文字。
-        if (pending > 0) {
-            val notice = Jv.card(this, Jv.CARD, 16)
-            notice.addView(
-                Jv.text(this, "$pending 段录音还没转成文字", 16f, Jv.TEXT, bold = true).apply {
-                    setPadding(Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 16), Jv.dp(this@JackVoiceActivity, 18), 0)
-                },
-            )
-            notice.addView(
-                Jv.text(this, "声音都在这台手机里，点「重新转写」就能再识别一次。", 13f, Jv.TEXT2).apply {
-                    setPadding(Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 6), Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 16))
-                },
-            )
-            col.addView(notice)
-        }
-
-        if (all.isEmpty()) {
-            col.addView(Jv.sectionLabel(this, "还没有记录"))
-            val empty = Jv.card(this)
-            empty.addView(
-                Jv.text(this, "说一句试试——文字上屏后就会出现在这里，原始录音也一起留着。", 14f, Jv.TEXT2).apply {
-                    setPadding(Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 18), Jv.dp(this@JackVoiceActivity, 18))
-                },
-            )
-            col.addView(empty)
-            return Jv.page(col)
-        }
-
-        // 按日期分组
-        val dayFmt = SimpleDateFormat("yyyy 年 M 月 d 日", Locale.CHINA)
-        val timeFmt = SimpleDateFormat("HH:mm", Locale.CHINA)
-        var lastDay = ""
-        all.forEach { e ->
-            val day = dayFmt.format(Date(e.atMillis))
-            if (day != lastDay) {
-                lastDay = day
-                col.addView(Jv.sectionLabel(this, day))
+        val page =
+            HistoryPageView(this).apply {
+                onPlayToggle = { entry -> VoiceAudioPlayer.toggle(this@JackVoiceActivity, entry) }
+                onRetranscribe = { entry -> retryEntry(entry) }
+                onCancelRetranscribe = {
+                    VoiceTranscriber.cancel()
+                    toast("已取消重新识别")
+                }
+                onCopy = { text ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("JackVoice", text))
+                    toast("已复制")
+                }
+                onDelete = { entry ->
+                    if (VoiceAudioPlayer.playingEntryId == entry.id) VoiceAudioPlayer.stop()
+                    VoiceAutoRetryManager.remove(this@JackVoiceActivity, entry.id)
+                    VoiceHistory.delete(this@JackVoiceActivity, entry)
+                }
             }
-            col.addView(entryCard(e, timeFmt))
-        }
-
-        col.addView(
-            Jv.text(this, "全部记录都存在本机，共 ${all.size} 条，其中 $recorded 条带录音，占用 ${formatMb(VoiceAudio.totalBytes(this))}。", 12f, Jv.TEXT2).apply {
-                setPadding(Jv.dp(this@JackVoiceActivity, 20), Jv.dp(this@JackVoiceActivity, 14), Jv.dp(this@JackVoiceActivity, 20), 0)
-            },
-        )
-        return Jv.page(col)
+        historyPageView = page
+        refreshHistoryPage()
+        return page
     }
 
     /**
-     * 一条历史记录。
-     *
-     * 三样东西必须一眼看见：**这段说的什么字**、**能不能听**、**为什么没有字**。
-     * 失败条目不是「空卡片」——它是一段还在的声音，配上失败原因和重试。
+     * 原地刷新历史记录页（DiffUtil 增量更新，绝不重建视图或丢失滚动位置）。
+     * 录音目录磁盘占用走后台 IO 异步统计，算完后仅刷新 Footer。
      */
-    private fun entryCard(
-        e: VoiceHistory.Entry,
-        timeFmt: SimpleDateFormat,
-    ): View {
-        val card = Jv.card(this, Jv.CARD, 16)
-        val pad16 = Jv.dp(this@JackVoiceActivity, 16)
+    private fun refreshHistoryPage() {
+        val page = historyPageView ?: return
+        val all = VoiceHistory.list(this)
+        val autoRetryIds = VoiceAutoRetryManager.pendingIds(this)
+        val recordedCount = all.count { it.hasAudio }
+        val sig = "${all.size}:$recordedCount:${all.firstOrNull()?.id.orEmpty()}"
+        val knownBytes = if (sig == cachedAudioBytesSig) cachedAudioBytes else null
 
-        val header =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(pad16, Jv.dp(this@JackVoiceActivity, 14), pad16, 0)
-            }
-        header.addView(
-            Jv.text(this, timeFmt.format(Date(e.atMillis)), 13f, Jv.TEXT2),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        page.submit(
+            entries = all,
+            autoRetryIds = autoRetryIds,
+            totalAudioBytes = knownBytes,
+            playingEntryId = playingEntryId,
+            playingProgress = playingProgress,
+            retryingEntryId = VoiceTranscriber.busyEntryId,
+            retryingProgress = VoiceTranscriber.busyProgress,
         )
-        // 时长 + 播放键：有录音才给听。
-        if (e.hasAudio) {
-            val durationText =
-                Jv.text(this, formatSeconds(e.durationMs), 13f, Jv.TEXT2).apply {
-                    setPadding(0, 0, Jv.dp(this@JackVoiceActivity, 10), 0)
-                }
-            header.addView(durationText)
 
-            val icon =
-                android.widget.ImageView(this).apply {
-                    setImageResource(R.drawable.ic_baseline_play_arrow_24)
-                    setColorFilter(Jv.TEXT2)
-                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-                    val p = Jv.dp(this@JackVoiceActivity, 8)
-                    setPadding(p, p, p, p)
-                    isClickable = true
-                    contentDescription = "试听这段录音"
-                    setOnClickListener { VoiceAudioPlayer.toggle(this@JackVoiceActivity, e) }
+        if (all.isNotEmpty() && knownBytes == null) {
+            historyAudioBytesJob?.cancel()
+            historyAudioBytesJob =
+                lifecycleScope.launch {
+                    val bytes = withContext(Dispatchers.IO) { VoiceAudio.totalBytes(applicationContext) }
+                    cachedAudioBytes = bytes
+                    cachedAudioBytesSig = sig
+                    if (currentTab == Tab.History && historyPageView === page) {
+                        page.updateTotalAudioBytes(bytes)
+                    }
                 }
-            val progress =
-                android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 1000
-                    progress = 0
-                    visibility = View.GONE
-                    progressTintList = android.content.res.ColorStateList.valueOf(Jv.ACCENT)
-                }
-            val playBox =
-                FrameLayout(this).apply {
-                    background = Jv.round(Jv.CARD_STRONG, Jv.dp(this@JackVoiceActivity, 17))
-                    val size = Jv.dp(this@JackVoiceActivity, 34)
-                    addView(icon, FrameLayout.LayoutParams(size, size))
-                    addView(
-                        progress,
-                        FrameLayout.LayoutParams(size, Jv.dp(this@JackVoiceActivity, 3), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                            bottomMargin = Jv.dp(this@JackVoiceActivity, 4)
-                        },
-                    )
-                    setOnClickListener { VoiceAudioPlayer.toggle(this@JackVoiceActivity, e) }
-                }
-            header.addView(
-                playBox,
-                LinearLayout.LayoutParams(Jv.dp(this@JackVoiceActivity, 34), Jv.dp(this@JackVoiceActivity, 34)),
-            )
-            playControls += PlayControl(e.id, icon, progress, durationText)
-        } else {
-            val duration = formatSeconds(e.durationMs)
-            if (duration.isNotEmpty()) header.addView(Jv.text(this, duration, 13f, Jv.TEXT2))
         }
-        card.addView(header)
-
-        if (e.hasText) {
-            card.addView(
-                Jv.text(this, e.text, 16f, Jv.TEXT).apply {
-                    setPadding(pad16, Jv.dp(this@JackVoiceActivity, 8), pad16, 0)
-                    setLineSpacing(Jv.dp(this@JackVoiceActivity, 5).toFloat(), 1f)
-                },
-            )
-        } else {
-            // 没有字：**一句话说清状态**，别再叠第二句解释。
-            //
-            // 以前这里是「状态行 + 蓝色提示行」两行，两行都在讲同一件事
-            // （「这段里没听到人声」+「声音还留着，可以点右上角听」），
-            // 卡片被撑得很高，真正要紧的「能不能重来」反而要往下找。
-            // 现在状态行只讲发生了什么，可重试时把那句话交给下面的按钮。
-            val statusLine =
-                when (e.status) {
-                    VoiceHistory.Status.Transcribing -> "正在识别…"
-                    VoiceHistory.Status.Empty -> "这段里没听到人声"
-                    VoiceHistory.Status.NoNetwork -> "当时网络没连上"
-                    VoiceHistory.Status.Recording -> "上次听写被中断了"
-                    // Failed 的 error 可能还是原始异常串（老记录、或者服务端回了别的错）：
-                    // 走同一套判定，别把 `connection closed` 这种话摆到用户面前。
-                    else -> VoiceFailure.describeForHistory(e.error)
-                }
-            card.addView(
-                Jv.text(this, statusLine, 15f, Jv.TEXT).apply {
-                    setPadding(pad16, Jv.dp(this@JackVoiceActivity, 8), pad16, 0)
-                },
-            )
-            // 第二行只在**确实还能重来**时出现，而且说的是下一步，不是复述状态。
-            // Empty 时什么都不加：服务端说没人说话，再怂恿重试是骗人。
-            if (e.canRetry) {
-                card.addView(
-                    Jv.text(this, "声音还在，可以再识别一次", 13f, Jv.ACCENT).apply {
-                        setPadding(pad16, Jv.dp(this@JackVoiceActivity, 6), pad16, 0)
-                    },
-                )
-            }
-        }
-
-        // 操作区：主操作靠左、删除永远贴右。
-        //
-        // 以前全部 `gravity = END`，于是「只有删除」的卡片上那颗键孤零零挂在最右边，
-        // 而「重新转写 + 删除」时两个键又挤在一起、分不出哪个是主操作。
-        // 现在重试/复制靠左起头，删除用 weight=1 的占位顶到最右。
-        val actions =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(pad16, Jv.dp(this@JackVoiceActivity, 8), pad16, Jv.dp(this@JackVoiceActivity, 12))
-            }
-        if (retryingEntryId == e.id) {
-            // 正在跑的那条，把「正在处理」写在它自己身上——不写在别处让人猜。
-            actions.addView(
-                Jv.text(this, "正在重新识别…", 14f, Jv.ACCENT).apply {
-                    setPadding(Jv.dp(this@JackVoiceActivity, 10), Jv.dp(this@JackVoiceActivity, 8), 0, Jv.dp(this@JackVoiceActivity, 8))
-                },
-            )
-        } else if (e.canRetry) {
-            actions.addView(
-                iconText("重新转写", Jv.ACCENT) { retryEntry(e) },
-            )
-        }
-        if (e.hasText) {
-            actions.addView(
-                iconText("复制") {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("JackVoice", e.text))
-                    toast("已复制")
-                },
-            )
-        }
-        // 占位：把删除推到最右，哪怕这一行只有它一个。
-        actions.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        actions.addView(
-            iconText("删除") {
-                if (VoiceAudioPlayer.playingEntryId == e.id) VoiceAudioPlayer.stop()
-                VoiceHistory.delete(this, e)
-                select(Tab.History)
-            },
-        )
-        card.addView(actions)
-        return card
     }
 
-    /** 用本地录音补出这一条的文字。识别在主界面里也能跑，不必回键盘。 */
+    /**
+     * 用本地录音重新转写这一条（对所有带录音的条目均可用，包括已有文字的记录）。
+     *
+     * 如果该条目原本已有正文（`Completed`），本次重转失败时会完整保留原有文字与状态，
+     * 绝不因临时断网把原本正常的记录破坏掉。
+     */
     private fun retryEntry(entry: VoiceHistory.Entry) {
-        // 先看有没有在跑别的：直接告诉用户是哪一条，别让他猜。
+        if (!entry.canRetranscribe) return
         val busy = VoiceTranscriber.busyEntryId
         if (busy != null && busy != entry.id) {
             val other = VoiceHistory.find(this, busy)
-            val at = other?.let { SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(it.atMillis)) }
+            val at = other?.let { HistoryListModel.formatClockTime(it.atMillis) }
             toast(if (at != null) "$at 那条正在重新识别，完成后再点这条" else "另一条正在重新识别，请稍等")
             return
         }
-        retryingEntryId = entry.id
-        select(Tab.History)
-        val started =
-            VoiceTranscriber.transcribe(
-                this,
-                entry.id,
-                object : VoiceTranscriber.Callback {
-                    override fun onDone(
-                        entryId: String,
-                        text: String,
-                    ) {
-                        // 回调在 OkHttp 线程：先切回主线程再碰状态和 View。
-                        onMain {
-                            retryingEntryId = null
-                            VoiceHistory.markCompleted(this@JackVoiceActivity, entryId, text, 0L)
-                            // 历史页**只把文字补进记录**，不往输入框里塞：
-                            // 这里没有「用户正在哪个输入框里说话」这个上下文，
-                            // 贸然 commitText 会落到他完全没在看的那个 App 里。
-                            // 文字就在下面这张卡片上，要复制有「复制」。
-                            toast("已补上 ${text.length} 个字")
-                            select(Tab.History)
-                        }
+        val preserveExistingText = entry.preservesTextOnRetryFailure
+        VoiceTranscriber.transcribe(
+            this,
+            entry.id,
+            object : VoiceTranscriber.Callback {
+                override fun onDone(
+                    entryId: String,
+                    text: String,
+                ) {
+                    onMain {
+                        VoiceHistory.markCompleted(this@JackVoiceActivity, entryId, text, 0L)
+                        VoiceAutoRetryManager.remove(this@JackVoiceActivity, entryId)
+                        toast(
+                            if (preserveExistingText) {
+                                "已重新转写（${text.length} 字）"
+                            } else {
+                                "已补上 ${text.length} 个字"
+                            },
+                        )
                     }
+                }
 
-                    override fun onFailed(
-                        entryId: String,
-                        message: String,
-                        retryable: Boolean,
-                    ) {
-                        onMain {
-                            retryingEntryId = null
-                            // 与语音面板共用同一个判断：只有「服务端说没人说话」才收按钮。
-                            // 以前这里是 if (retryable) NoNetwork else Empty —— 一个布尔
-                            // 把「网络抖动」和「这段真的没人说话」混成同一件事，
-                            // 断一次网按钮就再也不出现了。
+                override fun onFailed(
+                    entryId: String,
+                    message: String,
+                    retryable: Boolean,
+                ) {
+                    onMain {
+                        // 用户主动取消：保留原记录状态与文案，不覆盖原失败原因，也不重复弹窗。
+                        if (message == "已取消") return@onMain
+                        if (preserveExistingText) {
+                            toast("重新转写失败：${VoiceFailure.describe(message)}，已保留原文字")
+                        } else {
+                            val status = VoiceHistory.statusAfterRetryFailure(message, retryable)
                             VoiceHistory.markFailed(
                                 this@JackVoiceActivity,
                                 entryId,
-                                VoiceHistory.statusAfterRetryFailure(message, retryable),
+                                status,
                                 message,
                             )
+                            if (status == VoiceHistory.Status.Empty) {
+                                VoiceAutoRetryManager.remove(this@JackVoiceActivity, entryId)
+                            }
                             toast("重新识别失败：${VoiceFailure.describe(message)}")
-                            select(Tab.History)
                         }
                     }
-                },
-            )
-        if (!started) {
-            retryingEntryId = null
-            select(Tab.History)
-        }
+                }
+            },
+        )
     }
 
     // ── 待办 ────────────────────────────────────────────────────────────
@@ -1364,6 +1241,7 @@ class JackVoiceActivity :
     private fun toggleAsrEngine() {
         if (VoicePrefs.engine(this) == AsrEngine.Local) {
             VoicePrefs.setEngine(this, AsrEngine.Cloud)
+            VoiceAutoRetryManager.kick(this)
             toast("已切到云端识别")
             select(Tab.Settings)
             return
@@ -2250,11 +2128,15 @@ class JackVoiceActivity :
         val about = Jv.card(this)
         about.addView(Jv.row(this, "版本", BuildConfig.VERSION_NAME))
         about.addView(Jv.divider(this))
-        about.addView(
+        val historyCount = VoiceHistory.size(this)
+        val initialHistorySub =
+            cachedAudioBytes?.let { "共 $historyCount 条（录音 ${formatMb(it)}），清空" }
+                ?: "共 $historyCount 条，清空"
+        val historyRow =
             Jv.row(
                 this,
                 "听写记录",
-                "共 ${VoiceHistory.list(this).size} 条（录音 ${formatMb(VoiceAudio.totalBytes(this))}），清空",
+                initialHistorySub,
                 chevron = true,
             ) {
                 AlertDialog
@@ -2262,12 +2144,22 @@ class JackVoiceActivity :
                     .setTitle("清空听写记录？")
                     .setMessage("记录和本机保存的原始录音会一起删掉，不可恢复。")
                     .setPositiveButton("清空") { _, _ ->
+                        VoiceAutoRetryManager.clear(this)
                         VoiceHistory.clear(this)
+                        cachedAudioBytes = 0L
+                        cachedAudioBytesSig = ""
                         select(Tab.Settings)
                     }.setNegativeButton(android.R.string.cancel, null)
                     .show()
-            },
-        )
+            }
+        about.addView(historyRow)
+        lifecycleScope.launch {
+            val bytes = withContext(Dispatchers.IO) { VoiceAudio.totalBytes(applicationContext) }
+            cachedAudioBytes = bytes
+            val colBox = (historyRow as? ViewGroup)?.getChildAt(0) as? ViewGroup
+            val subView = colBox?.getChildAt(1) as? TextView
+            subView?.text = "共 ${VoiceHistory.size(this@JackVoiceActivity)} 条（录音 ${formatMb(bytes)}），清空"
+        }
         col.addView(about)
 
         return Jv.page(col)

@@ -73,15 +73,38 @@ class RetryFailureStatusTest :
                 entry(VoiceHistory.Status.Failed, hasAudio = false).canRetry shouldBe false
             }
         }
+
+        given("历史页手动重新转写（canRetranscribe）应对每一条带录音的记录都可用") {
+            then("已完成、失败、无网、甚至曾判没人说话的条目，只要有录音就能点重新转写") {
+                entry(VoiceHistory.Status.Completed, text = "已有识别结果").canRetranscribe shouldBe true
+                entry(VoiceHistory.Status.Failed).canRetranscribe shouldBe true
+                entry(VoiceHistory.Status.NoNetwork).canRetranscribe shouldBe true
+                entry(VoiceHistory.Status.Empty).canRetranscribe shouldBe true
+            }
+
+            then("正在录音、正在转写中、或没有音频文件的条目不能点重新转写") {
+                entry(VoiceHistory.Status.Recording).canRetranscribe shouldBe false
+                entry(VoiceHistory.Status.Transcribing).canRetranscribe shouldBe false
+                entry(VoiceHistory.Status.Completed, hasAudio = false, text = "老记录").canRetranscribe shouldBe false
+            }
+
+            then("原本已有正文的已完成条目，重转失败时必须保护原有文字") {
+                entry(VoiceHistory.Status.Completed, text = "原本好好的文字").preservesTextOnRetryFailure shouldBe true
+                entry(VoiceHistory.Status.Completed, text = "   ").preservesTextOnRetryFailure shouldBe false
+                entry(VoiceHistory.Status.NoNetwork, text = "").preservesTextOnRetryFailure shouldBe false
+                entry(VoiceHistory.Status.Failed, text = "").preservesTextOnRetryFailure shouldBe false
+            }
+        }
     })
 
 private fun entry(
     status: VoiceHistory.Status,
     hasAudio: Boolean = true,
+    text: String = "",
 ): VoiceHistory.Entry =
     VoiceHistory.Entry(
         id = "test",
-        text = "",
+        text = text,
         atMillis = 0L,
         durationMs = 1000L,
         fileName = if (hasAudio) "x.wav" else null,

@@ -476,7 +476,7 @@ object VoiceSession : VoiceEngine.Listener {
             state = VoiceState.Idle
             notifyState()
             pendingProbe = null
-            activeListeners().forEach { it.onVoiceNotice(probe.reason!!.message) }
+            activeListeners().forEach { it.onVoiceNotice(probe.reason.message) }
             return false
         }
 
@@ -755,6 +755,8 @@ object VoiceSession : VoiceEngine.Listener {
             )
         lastFinal = finalResult
         activeListeners().forEach { it.onVoiceFinal(finalResult) }
+        // 刚刚联网收完一轮：如果队列里还有之前隧道里攒的弱网录音，顺手推一把。
+        runCatching { VoiceAutoRetryManager.kick(host) }
     }
 
     override fun onError(message: String) {
@@ -786,6 +788,27 @@ object VoiceSession : VoiceEngine.Listener {
         activeListeners().forEach {
             it.onVoicePartial("")
             it.onVoiceStateChanged(state)
+        }
+        runCatching { VoiceCaptureService.refresh() }
+    }
+
+    /**
+     * 录音中途网络恢复、云端已重新连上并开始追赶上传缓冲音频。
+     */
+    override fun onAsrRecovered() {
+        if (!asrDegraded && asrNotice.isEmpty()) return
+        asrDegraded = false
+        asrNotice = ""
+        activeListeners().forEach {
+            it.onVoiceStateChanged(state)
+            it.onVoiceNotice("网络已恢复，正在同步上传刚才的录音")
+        }
+        runCatching { VoiceCaptureService.refresh() }
+    }
+
+    override fun onUploadProgress(progress: Float) {
+        if (state == VoiceState.Thinking) {
+            activeListeners().forEach { it.onVoiceStateChanged(state) }
         }
     }
 
@@ -824,7 +847,12 @@ object VoiceSession : VoiceEngine.Listener {
     override fun onRetryable(
         entryId: String,
         message: String,
+        autoRetryEligible: Boolean,
     ) {
+        val host = service ?: captureHost
+        val from = origin ?: VoiceOrigin.Panel
+        val stoppedBy = stopSource
+        val shouldFileAsMemo = VoiceDelivery.shouldFileAsMemo(from, stoppedBy, hasText = true)
         lastPartial = ""
         state = VoiceState.Idle
         asrDegraded = false
@@ -833,9 +861,46 @@ object VoiceSession : VoiceEngine.Listener {
         origin = null
         inMemoryRetryId = entryId
         // 同样要收掉前台服务：这一轮已经结束，只是没转出字而已。
-        finishCapture(service ?: captureHost)
+        finishCapture(host)
         notifyState()
-        activeListeners().forEach { it.onVoiceNotice("$message，可重新识别") }
+        if (autoRetryEligible && host != null) {
+            runCatching { VoiceAutoRetryManager.enqueue(host, entryId, shouldFileAsMemo) }
+            activeListeners().forEach { it.onVoiceNotice(message) }
+        } else {
+            activeListeners().forEach { it.onVoiceNotice("$message，可重新识别") }
+        }
+    }
+
+    /**
+     * 弱网/高铁隧道离线录音在网络恢复后由 [VoiceAutoRetryManager] 自动补转成功。
+     *
+     * 绝不往无关输入框硬插字：
+     * - 键盘面板空闲且没有其他预览/重识别任务时，给出只读预览卡让用户决定要不要插入；
+     * - 同时发一条静默可划掉的回执通知（点开直达历史记录），确保不漏消息。
+     */
+    fun onAutoRetranscribed(
+        ctx: Context,
+        entryId: String,
+        text: String,
+        filedAsMemo: Boolean,
+    ) {
+        post {
+            if (inMemoryRetryId == entryId) inMemoryRetryId = null
+            if (state == VoiceState.Idle && preview == null && retryingEntryId == null && service != null) {
+                preview = VoicePreview(entryId, text)
+            }
+            notifyState()
+            activeListeners().forEach {
+                it.onVoiceNotice(
+                    if (filedAsMemo) {
+                        "网络恢复，已自动转写并记进待办"
+                    } else {
+                        "网络恢复，已自动转写 ${text.length} 字"
+                    },
+                )
+            }
+            runCatching { VoiceCaptureService.notifyAutoRetranscribed(ctx.applicationContext, text, filedAsMemo) }
+        }
     }
 
     // ── 重新识别（失败的那条录音还在，用户点一下再试）──────────────────
@@ -926,6 +991,7 @@ object VoiceSession : VoiceEngine.Listener {
      */
     fun retry(entryId: String): Boolean {
         val svc = service ?: return false
+        val preserveOnFailure = runCatching { VoiceHistory.find(svc, entryId)?.preservesTextOnRetryFailure == true }.getOrDefault(false)
         val started =
             VoiceTranscriber.transcribe(
                 svc,
@@ -956,6 +1022,7 @@ object VoiceSession : VoiceEngine.Listener {
                             retryingEntryId = null
                             retryProgress = 0f
                             VoiceHistory.markCompleted(svc, entryId, text, 0L)
+                            runCatching { VoiceAutoRetryManager.remove(svc, entryId) }
                             // 文字已经进记录了，用户随时能在历史页看到；
                             // 这里只是把「要不要现在插进输入框」交还给他。
                             preview = VoicePreview(entryId, text)
@@ -974,27 +1041,17 @@ object VoiceSession : VoiceEngine.Listener {
                             disarmRetryWatchdog()
                             retryingEntryId = null
                             retryProgress = 0f
-                            // 写进记录时要**如实**分状态。
-                            //
-                            // 这里原来一律写 Status.Empty（「没听到人声」）。可 Empty 在
-                            // canRetry 里是被排除的——于是一次网络抖动就把这条录音
-                            // 永久判死：历史页说「这段里没听到人声」，重试按钮再也不出现，
-                            // 而音频其实好好的（实测 01:29 那条有 57% 的块是明显人声）。
-                            // 现在只有服务端真的说「这段没人说话」才记 Empty。
-                            VoiceHistory.markFailed(
-                                svc,
-                                entryId,
-                                VoiceHistory.statusAfterRetryFailure(message, retryable),
-                                message,
-                            )
-                            if (retryable) {
+                            if (!preserveOnFailure) {
+                                VoiceHistory.markFailed(
+                                    svc,
+                                    entryId,
+                                    VoiceHistory.statusAfterRetryFailure(message, retryable),
+                                    message,
+                                )
+                            }
+                            if (retryable && !preserveOnFailure) {
                                 inMemoryRetryId = entryId
                             } else {
-                                // 这条被判成「没人说话」了，但**别的录音还在**。
-                                // 以前这里只清掉「等于本条」的缓存，而缓存本来就指着本条，
-                                // 清完不会去历史里找下一条——刷新键就整个消失，
-                                // 明明还有 9 条可重试，用户却看不到入口。
-                                // 统一置空，让 getter 去历史里重新挑一条。
                                 inMemoryRetryId = null
                             }
                             notifyState()

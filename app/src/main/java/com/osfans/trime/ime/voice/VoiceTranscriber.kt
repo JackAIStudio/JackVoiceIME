@@ -8,24 +8,30 @@ package com.osfans.trime.ime.voice
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import timber.log.Timber
 import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
- * 把**已经存在本地的那段录音**重新送进识别，补出文字。
+ * 把**已经存在本地的那段录音**重新送进识别，补出或重跑文字。
  *
  * 和现场录音共用同一条流式通道（[VolcAsrClient]）与同一套后处理，
  * 所以补出来的字跟当时录的会是同一个结果，不存在「重试反而变差」。
  *
- * 与桌面版 `transcribe_pcm` 的节奏一致：3200 字节一块、块间 10ms，
- * 回放比实时快，但不会一次性全灌进去——一次性灌会撑爆发送队列，
- * 甚至出现「末包发出去之后又来一块」。
+ * ## 弱网与内存优化
  *
- * 一次只跑一条：用户连点两次不该把同一条录音识别两遍。
+ * 1. **按偏移流式读 WAV**：直接用 [RandomAccessFile] 按块（3200B）读取，
+ *    不再把整段录音 `readBytes()` 甚至 `toList().chunked()` 装箱成几百 MB 堆对象。
+ * 2. **按字节背压控速**：使用 `queuedBytes() <= SEND_WINDOW_BYTES`（64 KB），
+ *    彻底修复过去把 OkHttp 字节数误当帧数导致弱网退化为单帧串行的问题。
+ * 3. **统一全局状态广播**：无论由历史页、键盘面板还是后台联网自动补传发起，
+ *    [StateListener] 都会实时收到 `busyEntryId` 和 `progress`，各界面始终对齐同一事实。
  */
 object VoiceTranscriber {
     interface Callback {
-        /** 本地重识别的解码进度（0..1）；云端没有分片进度，不会回调。 */
+        /** 云端上传或本地解码进度（0..1）。 */
         fun onProgress(
             entryId: String,
             progress: Float,
@@ -44,7 +50,17 @@ object VoiceTranscriber {
         )
     }
 
+    /** 供历史页等界面实时感知「此刻有没有任务在重转写、进度到哪儿了」。 */
+    fun interface StateListener {
+        fun onTranscriberStateChanged(
+            busyEntryId: String?,
+            progress: Float,
+        )
+    }
+
     private val main = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
+    private val stateListeners = CopyOnWriteArraySet<StateListener>()
 
     private var job: Job? = null
     private var localJob: LocalJob? = null
@@ -54,14 +70,43 @@ object VoiceTranscriber {
     var busyEntryId: String? = null
         private set
 
-    fun isBusy(entryId: String? = null): Boolean {
-        val current = job?.entryId ?: localJob?.entryId ?: return false
-        return entryId == null || current == entryId
+    /** 当前重识别进度 0..1。 */
+    @Volatile
+    var busyProgress: Float = 0f
+        private set
+
+    fun addStateListener(listener: StateListener) {
+        stateListeners += listener
+        listener.onTranscriberStateChanged(busyEntryId, busyProgress)
     }
+
+    fun removeStateListener(listener: StateListener) {
+        stateListeners -= listener
+    }
+
+    private fun notifyState(
+        entryId: String?,
+        progress: Float,
+    ) {
+        val clamped = if (entryId == null) 0f else progress.coerceIn(0f, 1f)
+        busyProgress = clamped
+        val emit = {
+            stateListeners.forEach { l -> runCatching { l.onTranscriberStateChanged(entryId, clamped) } }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) emit() else main.post(emit)
+    }
+
+    fun isBusy(entryId: String? = null): Boolean =
+        synchronized(stateLock) {
+            val current = job?.entryId ?: localJob?.entryId ?: return false
+            entryId == null || current == entryId
+        }
 
     /**
      * 重新识别一条已存录音。
      *
+     * @param forceEngine 非空时强制使用指定引擎（例如联网自动补传明确走云端）；
+     *                    为 null 时按用户当前偏好 [VoicePrefs.engine] 决定。
      * @return false 表示没跑起来（正在忙 / 没有音频 / 没配 Key），
      *         原因已经通过 [callback] 报出去了。
      */
@@ -69,11 +114,14 @@ object VoiceTranscriber {
         ctx: Context,
         entryId: String,
         callback: Callback,
+        forceEngine: AsrEngine? = null,
     ): Boolean {
-        if (job != null || localJob != null) {
-            // 说清楚是哪一条，别让用户对着「另一段录音」猜。
-            val busy = job?.entryId ?: localJob?.entryId
-            val busyEntry = busy?.let { runCatching { VoiceHistory.find(ctx, it) }.getOrNull() }
+        val alreadyBusyId =
+            synchronized(stateLock) {
+                job?.entryId ?: localJob?.entryId
+            }
+        if (alreadyBusyId != null) {
+            val busyEntry = runCatching { VoiceHistory.find(ctx, alreadyBusyId) }.getOrNull()
             val at =
                 busyEntry?.let {
                     java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA).format(java.util.Date(it.atMillis))
@@ -93,16 +141,17 @@ object VoiceTranscriber {
             return false
         }
         val audioFile = VoiceAudio.file(ctx, entry.fileName!!)
-        if (audioFile == null || !audioFile.isFile || audioFile.length() <= 44) {
+        if (audioFile == null || !audioFile.isFile || VoiceAudio.pcmBytesOf(audioFile) <= 0L) {
             callback.onFailed(entryId, "录音文件读不出来", retryable = false)
             return false
         }
-        if (VoicePrefs.engine(ctx) == AsrEngine.Local) {
+        val targetEngine = forceEngine ?: VoicePrefs.engine(ctx)
+        if (targetEngine == AsrEngine.Local) {
             if (!LocalModelManager.isReady(ctx)) {
                 callback.onFailed(entryId, "本地模型还没下载好", retryable = false)
                 return false
             }
-            localJob =
+            val created =
                 LocalJob(
                     ctx = ctx.applicationContext,
                     entryId = entryId,
@@ -110,59 +159,115 @@ object VoiceTranscriber {
                     durationMs = entry.durationMs,
                     callback = callback,
                 )
-            busyEntryId = entryId
-            localJob?.start()
+            synchronized(stateLock) {
+                if (job != null || localJob != null) {
+                    callback.onFailed(entryId, "另一条正在重新识别，请稍等", retryable = true)
+                    return false
+                }
+                localJob = created
+                busyEntryId = entryId
+            }
+            notifyState(entryId, 0f)
+            created.start()
             return true
-        }
-        val pcm = VoiceAudio.readPcm(ctx, entry.fileName!!)
-        if (pcm == null || pcm.isEmpty()) {
-            callback.onFailed(entryId, "录音文件读不出来", retryable = false)
-            return false
         }
         val key = VoicePrefs.apiKey(ctx)
         if (key.isBlank()) {
             callback.onFailed(entryId, "请先在设置里填语音 API Key", retryable = false)
             return false
         }
-        job = Job(ctx.applicationContext, entryId, pcm, key, callback)
-        busyEntryId = entryId
-        job?.start()
+        if (!VoiceNetwork.isOnline(ctx)) {
+            callback.onFailed(entryId, "网络没连上", retryable = true)
+            return false
+        }
+        val created =
+            Job(
+                ctx = ctx.applicationContext,
+                entryId = entryId,
+                audioFile = audioFile,
+                durationMs = entry.durationMs,
+                key = key,
+                callback = callback,
+            )
+        synchronized(stateLock) {
+            if (job != null || localJob != null) {
+                callback.onFailed(entryId, "另一条正在重新识别，请稍等", retryable = true)
+                return false
+            }
+            job = created
+            busyEntryId = entryId
+        }
+        notifyState(entryId, 0f)
+        created.start()
         return true
     }
 
-    /** 用户切走 / 关面板：把正在跑的这条收掉。 */
+    /** 用户切走 / 取消：把正在跑的这条收掉。 */
     fun cancel() {
-        job?.abandon("已取消")
-        localJob?.abandon("已取消")
+        val currentCloud: Job?
+        val currentLocal: LocalJob?
+        synchronized(stateLock) {
+            currentCloud = job
+            currentLocal = localJob
+        }
+        currentCloud?.abandon("已取消")
+        currentLocal?.abandon("已取消")
+    }
+
+    private fun clearCloudJob(target: Job) {
+        val cleared =
+            synchronized(stateLock) {
+                if (job === target) {
+                    job = null
+                    busyEntryId = null
+                    true
+                } else {
+                    false
+                }
+            }
+        if (cleared) notifyState(null, 0f)
+    }
+
+    private fun clearLocalJob(target: LocalJob) {
+        val cleared =
+            synchronized(stateLock) {
+                if (localJob === target) {
+                    localJob = null
+                    busyEntryId = null
+                    true
+                } else {
+                    false
+                }
+            }
+        if (cleared) notifyState(null, 0f)
     }
 
     /**
-     * 一次回放。所有回调都先回到主线程再碰状态，
-     * OkHttp 的线程不该直接改 [VoiceHistory]。
+     * 一次云端流式回放。按文件偏移读取 PCM，按字节背压发送，绝不整段装箱进堆。
      */
     private class Job(
         private val ctx: Context,
         val entryId: String,
-        private val pcm: ByteArray,
+        private val audioFile: File,
+        private val durationMs: Long,
         private val key: String,
         private val callback: Callback,
     ) {
-        private val chunks = pcm.toList().chunked(CHUNK_BYTES).map { it.toByteArray() }
+        private val totalPcmBytes = VoiceAudio.pcmBytesOf(audioFile)
+        private val timeoutMs = CloudStreamPolicy.retranscribeTimeoutMs(durationMs)
 
-        private var sent = 0
+        private var reader: RandomAccessFile? = null
+        private var sentOffset = 0L
+        private var eosSent = false
         private var opened = false
+
+        @Volatile
         private var done = false
         private var client: VolcAsrClient? = null
+        private var lastProgressAtMs = 0L
+        private var lastReportedProgress = -1f
 
-        /**
-         * 空转次数：`pump` 每一拍都在等「发送队列空出来」，可队列如果一直不空，
-         * `sent` 就永远不前进，而每 10ms 一拍会一直排下去——直到 60 秒总超时。
-         * 用户看到的就是「正在重新识别…」转一分钟。
-         *
-         * 连续空转超过 [MAX_STALL_TICKS] 就当这条送不出去了，立刻收尾报错，
-         * 别让人干等。
-         */
-        private var stalledTicks = 0
+        private val pumpTask = Runnable { pump() }
 
         private val timeout =
             Runnable {
@@ -171,10 +276,6 @@ object VoiceTranscriber {
                 callback.onFailed(entryId, "重新识别超时，请稍后再试", retryable = true)
             }
 
-        /**
-         * 建连看门狗：`onOpen` 不来时 `pump` 根本不会启动，只能靠 60 秒总超时兜底。
-         * 那太久了——连不上就说连不上。
-         */
         private val openTimeout =
             Runnable {
                 if (done || opened) return@Runnable
@@ -182,7 +283,24 @@ object VoiceTranscriber {
                 callback.onFailed(entryId, "连接识别服务超时，请检查网络", retryable = true)
             }
 
+        private val finalAfterEosTimeout =
+            Runnable {
+                if (done) return@Runnable
+                finish()
+                callback.onFailed(entryId, "等待服务端结果超时，请稍后再试", retryable = true)
+            }
+
         fun start() {
+            reader =
+                runCatching { RandomAccessFile(audioFile, "r") }
+                    .onFailure { Timber.w(it, "打开录音文件失败：${audioFile.name}") }
+                    .getOrNull()
+            if (reader == null || totalPcmBytes <= 0L) {
+                finish()
+                callback.onFailed(entryId, "录音文件读不出来", retryable = false)
+                return
+            }
+
             val c =
                 VolcAsrClient(
                     VolcAsrClient.Config(
@@ -209,11 +327,10 @@ object VoiceTranscriber {
                             if (done) return
                             Timber.w("重新识别失败 $entryId：$message")
                             finish()
-                            callback.onFailed(entryId, message, retryable = true)
+                            callback.onFailed(entryId, message, retryable = !VoiceFailure.isAuth(message))
                         }
 
                         override fun onClosed() {
-                            // 正常情况下终稿先到；只关不发说明对端提前收摊了。
                             if (done) return
                             finish()
                             callback.onFailed(entryId, "连接被对端关闭", retryable = true)
@@ -222,13 +339,15 @@ object VoiceTranscriber {
                         override fun onOpen() {
                             if (done || opened) return
                             opened = true
-                            pump()
+                            lastProgressAtMs = SystemClock.elapsedRealtime()
+                            main.removeCallbacks(openTimeout)
+                            main.post(pumpTask)
                         }
                     },
                 )
             client = c
             c.start()
-            main.postDelayed(timeout, TIMEOUT_MS)
+            main.postDelayed(timeout, timeoutMs)
             main.postDelayed(openTimeout, OPEN_TIMEOUT_MS)
         }
 
@@ -241,50 +360,91 @@ object VoiceTranscriber {
             return runCatching { PunctuationProcessor.apply(processed, mode) }.getOrDefault(processed)
         }
 
-        /**
-         * 一块一块送。队列里压着的帧多了就等下一拍，
-         * 顺带把「末包之后又来一块」从根上避掉。
-         */
-        private fun pump() {
+        private fun reportProgress(progress: Float) {
             if (done) return
-            val c = client ?: return
-            var progressed = false
-            if (sent < chunks.size && c.queuedFrames() <= SEND_WINDOW) {
-                if (c.feed(chunks[sent])) {
-                    sent += 1
-                    progressed = true
-                }
-            }
-            if (sent >= chunks.size) {
-                c.stop()
-                return
-            }
-            // 队列一直满、送不进去：别无限空转，攒够次数就认输。
-            // 否则 `sent` 卡住不动，`pump` 每 10ms 排一次，直到 60 秒总超时——
-            // 用户盯着「正在重新识别…」干等一分钟，就是这么来的。
-            if (progressed) {
-                stalledTicks = 0
-            } else if (++stalledTicks > MAX_STALL_TICKS) {
-                finish()
-                callback.onFailed(entryId, "这段录音送不出去，请稍后再试", retryable = true)
-                return
-            }
-            main.postDelayed({ pump() }, SEND_INTERVAL_MS)
+            val clamped = progress.coerceIn(0f, 1f)
+            if (lastReportedProgress >= 0f && clamped - lastReportedProgress < 0.02f && clamped < 0.95f) return
+            lastReportedProgress = clamped
+            notifyState(entryId, clamped)
+            callback.onProgress(entryId, clamped)
         }
 
-        /** 收尾：挪回主线程、断开连接、让总闸重新可以接活。 */
+        /** 按文件偏移分块推送，受字节发送窗口 [CloudStreamPolicy.SEND_WINDOW_BYTES] 背压控制。 */
+        private fun pump() {
+            if (done || eosSent) return
+            val c = client ?: return
+            val raf = reader ?: return
+            var progressed = false
+            var burst = 0
+            while (
+                !done &&
+                sentOffset < totalPcmBytes &&
+                burst < CloudStreamPolicy.CATCHUP_BURST_CHUNKS &&
+                c.queuedBytes() <= CloudStreamPolicy.SEND_WINDOW_BYTES
+            ) {
+                val slice = readSlice(raf, sentOffset, CloudStreamPolicy.CHUNK_BYTES)
+                if (slice == null || slice.isEmpty()) break
+                if (!c.feed(slice)) break
+                sentOffset += slice.size
+                progressed = true
+                burst++
+            }
+
+            if (done) return
+
+            if (sentOffset >= totalPcmBytes) {
+                eosSent = true
+                reportProgress(0.95f)
+                c.stop()
+                main.postDelayed(finalAfterEosTimeout, FINAL_AFTER_EOS_TIMEOUT_MS)
+                return
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            if (progressed) {
+                lastProgressAtMs = now
+                reportProgress(CloudStreamPolicy.uploadProgress(sentOffset, totalPcmBytes, eosSent = false))
+            } else if (now - lastProgressAtMs > CloudStreamPolicy.STALL_TIMEOUT_MS) {
+                finish()
+                callback.onFailed(entryId, "网络较慢，这段录音暂时送不出去", retryable = true)
+                return
+            }
+            main.postDelayed(pumpTask, CloudStreamPolicy.PUMP_INTERVAL_MS)
+        }
+
+        private fun readSlice(
+            raf: RandomAccessFile,
+            offset: Long,
+            maxBytes: Int,
+        ): ByteArray? {
+            val remaining = totalPcmBytes - offset
+            if (remaining <= 0L) return null
+            val toRead = minOf(maxBytes.toLong(), remaining).toInt()
+            return runCatching {
+                raf.seek(WAV_HEADER_BYTES + offset)
+                val buf = ByteArray(toRead)
+                var total = 0
+                while (total < toRead) {
+                    val n = raf.read(buf, total, toRead - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total <= 0) null else if (total == toRead) buf else buf.copyOf(total)
+            }.onFailure { Timber.w(it, "回放读取录音切片失败 offset=$offset") }.getOrNull()
+        }
+
         private fun finish() {
             if (done) return
             done = true
-            client?.cancel()
-            client = null
+            main.removeCallbacks(pumpTask)
             main.removeCallbacks(timeout)
             main.removeCallbacks(openTimeout)
-            // 结果与状态要落在同一条时间线上，别让 UI 先看到「空闲」再看到文字。
-            main.post {
-                if (VoiceTranscriber.job === this) VoiceTranscriber.job = null
-                busyEntryId = null
-            }
+            main.removeCallbacks(finalAfterEosTimeout)
+            client?.cancel()
+            client = null
+            runCatching { reader?.close() }
+            reader = null
+            clearCloudJob(this)
         }
 
         fun abandon(reason: String) {
@@ -296,9 +456,6 @@ object VoiceTranscriber {
 
     /**
      * 本地重识别：读已落盘的 PCM，交给共享的 sherpa recognizer 做一次离线解码。
-     *
-     * 不建 WebSocket、不看网络；本地模式下这条路径不会再出现「正在重新识别…」
-     * 卡在等服务器。超过 [LOCAL_TIMEOUT_MS] 由看门狗收掉，界面恢复可点。
      */
     private class LocalJob(
         private val ctx: Context,
@@ -327,7 +484,10 @@ object VoiceTranscriber {
                         modelDir = LocalModelManager.modelDir(ctx),
                         pcmFile = audioFile,
                         onProgress = { progress ->
-                            main.post { if (!done) callback.onProgress(entryId, progress) }
+                            if (!done) {
+                                notifyState(entryId, progress)
+                                main.post { if (!done) callback.onProgress(entryId, progress) }
+                            }
                         },
                         isCancelled = { done },
                     )
@@ -335,7 +495,8 @@ object VoiceTranscriber {
             main.post {
                 if (done) return@post
                 done = true
-                cleanup()
+                main.removeCallbacks(timeout)
+                clearLocalJob(this)
                 result
                     .onSuccess { raw ->
                         val processed = postProcess(ctx, raw)
@@ -355,18 +516,11 @@ object VoiceTranscriber {
             if (done) return
             done = true
             main.removeCallbacks(timeout)
-            cleanup()
+            clearLocalJob(this)
             callback.onFailed(entryId, message, retryable = true)
         }
 
         fun abandon(reason: String) = fail(reason)
-
-        private fun cleanup() {
-            main.post {
-                if (VoiceTranscriber.localJob === this) VoiceTranscriber.localJob = null
-                busyEntryId = null
-            }
-        }
 
         private fun postProcess(
             context: Context,
@@ -378,32 +532,13 @@ object VoiceTranscriber {
         }
     }
 
-    private const val CHUNK_BYTES = 3_200
+    private const val WAV_HEADER_BYTES = 44L
 
-    /** 发送窗口：队列里压着的帧数低于它才继续送。 */
-    private const val SEND_WINDOW = 8L
-
-    private const val SEND_INTERVAL_MS = 10L
-
-    /**
-     * 连续多少拍送不进去就认输。
-     *
-     * 一拍 10ms，200 拍 = 2 秒。整段回放正常几秒就推完了，
-     * 连续两秒一帧都推不进去，基本就是连接废了，没必要再耗。
-     */
-    private const val MAX_STALL_TICKS = 200
-
-    /**
-     * 建连上限。
-     *
-     * `onOpen` 不来时 `pump` 不会启动，只剩总超时兜底——那要 60 秒。
-     * 断网、DNS 卡住时用户得盯着「正在重新识别…」转一分钟，太离谱。
-     * 15 秒足够走完一次 TCP + TLS 握手，走不完就是连不上。
-     */
+    /** 建连上限：15 秒走不完 TCP + TLS 握手就是连不上。 */
     private const val OPEN_TIMEOUT_MS = 15_000L
 
-    /** 整段回放的上限。一分钟的录音通常几秒就出结果。 */
-    private const val TIMEOUT_MS = 60_000L
+    /** 整段音频发完末包后，等服务端返回二遍终稿的上限（长录音二遍计算可能要数秒）。 */
+    private const val FINAL_AFTER_EOS_TIMEOUT_MS = 15_000L
 
     /** 本地重识别的最短看门狗；长录音按 durationMs 放宽。 */
     private const val LOCAL_TIMEOUT_MS = 30_000L

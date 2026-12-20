@@ -730,6 +730,7 @@ class VoicePanelView(
                 // 等终稿时把「已经收下多少字」带出去：数字在动，
                 // 用户就知道它在干活，而不是卡死了。
                 partialChars = if (state == VoiceState.Thinking) VoiceEngine.partialLength else 0,
+                uploadProgress = if (state == VoiceState.Thinking) VoiceEngine.uploadProgress else 0f,
             )
         statusView.text = text.orEmpty()
         statusView.visibility = if (text == null) GONE else VISIBLE
@@ -774,7 +775,7 @@ class VoicePanelView(
                 blocked != null -> blocked.short
                 asrDegraded -> {
                     val reason = asrNotice.ifBlank { "网络没连上" }
-                    "$reason，先录着 · 再次点击完成"
+                    "$reason，本地缓冲录音中（恢复后自动上传）"
                 }
 
                 else -> "再次点击以完成"
@@ -791,7 +792,11 @@ class VoicePanelView(
      */
     private fun refreshThinkingHint() {
         if (state != VoiceState.Thinking) return
-        hintView.text = VoiceCenterStatus.thinkingHint(VoiceEngine.partialLength)
+        hintView.text =
+            VoiceCenterStatus.thinkingHint(
+                partialChars = VoiceEngine.partialLength,
+                catchingUpUpload = VoiceEngine.isCatchingUpUpload,
+            )
         hintView.visibility = VISIBLE
     }
 

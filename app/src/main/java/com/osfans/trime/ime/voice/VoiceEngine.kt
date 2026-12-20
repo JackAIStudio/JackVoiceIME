@@ -8,46 +8,33 @@ package com.osfans.trime.ime.voice
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.osfans.trime.util.appContext
 import timber.log.Timber
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 录音 + 识别。**必须由 [VoiceCaptureService] 在 `startForeground()` 之后启动。**
  *
- * Android 11 起，拿麦克风要求应用处于前台、或持有 `microphone` 类型的前台服务；
- * 输入法服务本身不算前台（实测会 `getInputForAttr: EX_SECURITY, missing perms for
- * source 6`）。Typeless 的 `AudioRecordingForegroundService` 正是为此存在。
+ * ## 录音永远先落盘，云端按偏移缓冲追赶
  *
- * 输入法与这个服务同进程，所以直接用单例回传，不走 Binder。
- * 所有回调都切到主线程——调用方拿到就能直接改 UI / 调输入连接。
- *
- * ## 同一块 PCM 走两条路
- *
- * 每一块音频既喂给流式识别，也**同时写进本地 WAV**（[VoiceAudio]）。
- * 网络断了、终稿没等到、进程被回收，声音都还在，用户能重来。
- * 写盘失败不会拖累识别——最多这一轮没存上，日志里有记录。
- *
- * ## 识别会断，录音不会
- *
- * 这是这一层最要紧的约定：**麦克风与网络解耦**。
- *
- * 以前识别连接一失败就走 [finishWithError]，顺手把录音也收了——用户正说着话，
- * 地铁进隧道、VPN 抖一下，屏幕直接弹「识别失败：connection closed」，
- * 后面说的话一个字都没录下来，连重试的音频都没有。这完全说不过去：
- * 麦克风是本地的，网络是外部的，外部的坏了不该把本地的也停掉。
- *
- * 现在连接断掉只做一件事：把 [asr] 置空、记下 [asrError]，**录音继续**。
- * 停止时如果一遍结果都没有，就走「先存着，回头再识别」：
- *
- * ```
- * 连接断了 / 一开始就没网 → 录音照常 → 停下 → 音频落盘 → 历史里留一条可重试的记录
- *                                              → 用户点刷新键 / 历史页「重新转写」
- * ```
- *
- * 只有麦克风本身坏了（[VoiceRecorder] 报错）才真的结束这一轮——那种情况下
- * 也没有音频可以留。
+ * 1. 每一块 100ms PCM 永远先写进本地 `.wav.part`（[VoiceAudio.Writer]）。
+ *    这个文件本身就是**无限容量、零额外堆内存占用的本地音频缓冲区**。
+ * 2. 云端流式识别不再把录音帧直接往 WebSocket 里裸塞，而是维护一个单调字节游标
+ *    [cloudSentOffset]：
+ *    - 网络通畅时，音频一写盘就立即送出，延迟与直发无异；
+ *    - 网络高延迟/丢包时，受 [CloudStreamPolicy.SEND_WINDOW_BYTES] 背压控制暂缓推帧，
+ *      **绝不静默丢帧**；
+ *    - 高铁/隧道断网或开录时无网，录音照常进行，自动挂载系统网络监听 + 指数退避重连；
+ *      一旦信号恢复建连成功，游标归零从第 0 字节快进追赶上传全部已缓冲音频，
+ *      追平后无缝回到实时流式识别，界面自动恢复出字；
+ *    - 停止录音时，若刚恢复网络则立刻补传完整 WAV；若仍彻底无网，则优雅收尾保存为
+ *      `NoNetwork`，交由 [VoiceAutoRetryManager] 在联网后自动补转写。
+ * 3. **红线：绝不拿断流前半截残文冒充终稿上屏**。中途连接一旦断开，立即清空流式缓存，
+ *    只有健康连接把整段录音完整送完后的一遍结果或二遍终稿，才允许落成 `Completed`。
  */
 object VoiceEngine {
     interface Listener {
@@ -63,32 +50,32 @@ object VoiceEngine {
         /**
          * 这一轮没转出文字，但**录音已经留在本地**了。
          *
-         * 与 [onError] 分开：超时兜底那句一个错都没有，只是没拿到结果，
-         * 走 onError 会让界面报一个并不存在的「失败原因」，而且拿不到重试入口。
-         *
-         * @param entryId 历史里那条记录，界面可以直接拿它去重识别
+         * @param entryId 历史里那条记录，界面可以直接拿它去重识别或排入联网自动补传
+         * @param message 面向用户的简短说明
+         * @param autoRetryEligible 是否适合在网络恢复后自动补转写（云端网络失败时为 true）
          */
         fun onRetryable(
             entryId: String,
             message: String,
+            autoRetryEligible: Boolean = false,
         ) {}
 
         /**
-         * 识别这条线断了（断网 / 连接被掐），**但录音还在继续**。
-         *
-         * 这不是失败提示，是状态变化：界面上那句「正在聆听」得换成
-         * 「先录着，稍后识别」，否则用户以为字还会出来。
-         *
-         * @param message 断开的原因，已经是可以直接看的措辞
+         * 识别这条线断了（断网 / 连接被掐），**但录音还在继续本地缓冲**。
          */
         fun onAsrDegraded(message: String) {}
 
         /**
-         * 麦克风拿不到（被别的应用占了 / 权限没了 / 系统关了）。
-         *
-         * 录音**还在继续**，只是收不到声音。界面该把「正在聆听」换成原因，
-         * 让用户知道不是自己没说、也不是软件卡了。
+         * 录音中途网络恢复并已重新连上云端识别，正在追赶上传本地缓冲音频。
          */
+        fun onAsrRecovered() {}
+
+        /**
+         * 停录后正在把缓冲音频追赶上传到云端的进度（0..1）；正常实时收尾时为 0。
+         */
+        fun onUploadProgress(progress: Float) {}
+
+        /** 麦克风拿不到（被别的应用占了 / 权限没了 / 系统关了），录音继续。 */
         fun onMicBlocked(reason: MicStatus.Reason) {}
 
         /** 麦克风又能收到声音了，把 [onMicBlocked] 那条提示撤掉。 */
@@ -100,7 +87,7 @@ object VoiceEngine {
         /** 连上了识别服务，边说边出字。 */
         Online,
 
-        /** 没有网，或者连接中途断了：**只录音**，停下之后再识别。 */
+        /** 没有网，或者连接中途断了：**本地缓冲录音**，网络一恢复就自动追赶上传。 */
         Offline,
 
         /** 本地模型在跑，边说边出字；跟网络无关。 */
@@ -121,44 +108,32 @@ object VoiceEngine {
     var engine: AsrEngine = AsrEngine.Cloud
         private set
 
-    /** 本轮音频的落盘器。null 表示这一轮存不下来（目录不可写等），识别照常。 */
+    /** 本轮音频的落盘器。null 表示这一轮存不下来（目录不可写等），退回内存兜底。 */
+    @Volatile
     private var audio: VoiceAudio.Writer? = null
+
+    /** 仅当磁盘写盘失败（audio == null）时的内存缓冲兜底，上限 10MB。 */
+    private val fallbackLock = Any()
+    private var fallbackPcm: ByteArrayOutputStream? = null
 
     private val result = StringBuilder()
     private val stopped = AtomicBoolean(true)
 
-    /** 本次录音开始时间，用来算听写时长（统计页要用）。 */
     @Volatile
     private var startedAt = 0L
 
-    /**
-     * 这一轮录音的起点（墙上时间）；没在录时是 0。
-     *
-     * 通知栏的计时器直接拿它当 `setWhen()`：系统自己走秒，
-     * 不必在这里起一个 Handler 每秒 notify 一次——锁屏、息屏、下拉面板
-     * 三种情况都由系统保证对时，而且不耗电。
-     */
     val startedAtMillis: Long get() = startedAt
 
-    /** 点停止的时刻，用来区分「等到了终稿」和「超时拿一遍结果兜底」。 */
     private var stopAt = 0L
-
-    /** 本轮的听写历史条目。录音一开始就建，失败也留着。 */
     private var entryId: String = ""
-
-    /** 停止录音时收尾出来的 WAV，等终稿到了再挂到记录上。 */
     private var stoppedArtifact: VoiceAudio.Artifact? = null
 
-    /**
-     * 识别连接断掉的原因。非空表示这一轮**只录了音、没有识别**。
-     *
-     * 连接断掉时录音照旧，这个字段就是「停下来之后该怎么收尾」的依据：
-     * 一遍结果都没有的话，音频直接进历史、留成可重试，而不是当成功收场。
-     */
+    @Volatile
+    private var stoppedAudioFile: File? = null
+
     @Volatile
     private var asrError: String? = null
 
-    /** 这一轮的来路：连上了识别服务，还是一开始就没网。界面据此换提示语。 */
     @Volatile
     var mode: Mode = Mode.Online
         private set
@@ -167,24 +142,79 @@ object VoiceEngine {
     var isRecording = false
         private set
 
-    /** 已经停止录音、正在等服务端终稿。切模块 / 重建输入法时靠它恢复「处理中」。 */
     @Volatile
     var isWaitingFinal = false
         private set
+
+    /** 停录后若仍在把缓冲音频补传到云端，这里反映上传进度（0..1）；普通场景为 0。 */
+    @Volatile
+    var uploadProgress: Float = 0f
+        private set
+
+    /** 当前是否正处于「停录后补传缓冲音频」阶段。 */
+    @Volatile
+    var isCatchingUpUpload: Boolean = false
+        private set
+
+    // ── 云端偏移缓冲与自动重连状态（全部只在 main 线程读写）──────────────────
+
+    /** 递增会话代数：屏蔽旧连接异步迟到的 onOpen/onPartial/onError/onClosed。 */
+    private var cloudGen = 0L
+    private var cloudConfig: VolcAsrClient.Config? = null
+    private var cloudSentOffset = 0L
+    private var cloudEosSent = false
+    private var cloudStreamHealthy = false
+    private var cloudLastProgressAtMs = 0L
+    private var cloudReconnectAttempt = 0
+    private var cloudLastReconnectTriggerAtMs = 0L
+    private var cloudStopRetryUsed = false
+    private var cloudAuthFailed = false
+    private var cloudNetworkObserver: AutoCloseable? = null
+    private val cloudPumpPending = AtomicBoolean(false)
+
+    private val cloudPumpTask =
+        Runnable {
+            cloudPumpPending.set(false)
+            pumpCloud()
+        }
+
+    private val cloudOpenTimeoutTask =
+        Runnable {
+            if (stopped.get() || engine != AsrEngine.Cloud) return@Runnable
+            val c = asr ?: return@Runnable
+            if (c.isReady) return@Runnable
+            onCloudBroken("连接识别服务超时")
+        }
+
+    private val cloudReconnectTask =
+        Runnable {
+            if (stopped.get() || engine != AsrEngine.Cloud || !isRecording) return@Runnable
+            if (asr != null || cloudAuthFailed) return@Runnable
+            tryReconnectCloud(fromNetworkEvent = false)
+        }
+
+    private val cloudFinalTimeoutTask =
+        Runnable {
+            if (stopped.get()) return@Runnable
+            finish(fromTimeout = true)
+        }
+
+    private val localFinalTimeoutTask =
+        Runnable {
+            if (stopped.get()) return@Runnable
+            finish(fromTimeout = true)
+        }
 
     fun setListener(value: Listener?) {
         listener = value
     }
 
-    /** 当前这轮记录编号（面板重试按钮要知道重试哪一条）。 */
     val currentEntryId: String get() = entryId
 
-    /** 刚刚失败、音频还在的那条记录。界面据此亮出「重试」。 */
     @Volatile
     var failedEntryId: String = ""
         private set
 
-    /** 最近一轮成功落进历史记录的条目 id 与时长，供会话广播给 App 实时界面。 */
     @Volatile
     var lastCompletedEntryId: String = ""
         private set
@@ -193,38 +223,18 @@ object VoiceEngine {
     var lastCompletedDurationMs: Long = 0L
         private set
 
-    /** 这一轮有没有存到音频。事件收尾后可能已经没了，只适合在录音/处理中问。 */
     val hasAudio: Boolean get() = audio != null || entryId.isNotEmpty()
 
-    /**
-     * 现在点一下能不能真的录起来。
-     *
-     * 给「常驻通知该不该挂出来」用：挂一条点了没反应的通知比不挂更糟。
-     * 这里**不碰麦克风**（只查权限与配置），所以可以随时调，不会抢录音或占用硬件。
-     *
-     * 与 [startRecording] 开头的几个守卫一一对应，别只在一边加条件：
-     * 那边拦下来会走 `onError`，而通知栏是没有地方显示这句错误的。
-     */
     fun canStartCapture(ctx: Context): Boolean {
         if (isRecording || isWaitingFinal) return false
-
-        // 麦克风权限 / AppOps / 系统总开关。注意只拦「确定拿不到」的那两种，
-        // 与 VoiceSession.start() 的判定保持一致（别人正在录不等于我们录不到）。
         val probe = MicStatus.probeBeforeStart(ctx).reason
         if (probe == MicStatus.Reason.PermissionDenied || probe == MicStatus.Reason.MicMuted) return false
-
         return when (VoicePrefs.engine(ctx)) {
             AsrEngine.Cloud -> VoicePrefs.apiKey(ctx).isNotBlank()
-            // 本地模型没下载完时 startRecording 会直接失败，通知栏没法解释这件事。
             AsrEngine.Local -> LocalModelManager.isReady(ctx)
         }
     }
 
-    /**
-     * 调用前必须已经 `startForeground(...)`，否则麦克风仍会被系统拒绝。
-     *
-     * @return 麦克风真的起来了才为 true；起不来时错误已经通过 listener 报出去。
-     */
     fun startRecording(ctx: Context): Boolean {
         if (isRecording) return false
         val selected = VoicePrefs.engine(ctx)
@@ -237,20 +247,10 @@ object VoiceEngine {
             post { listener?.onError("本地模型还没下载好，先在键盘上点「本地」下载") }
             return false
         }
-        // 点「本地」时已经预热过一次；这里再调只是兜底，已加载时几乎无开销。
         if (selected == AsrEngine.Local) LocalAsrEngine.preload(LocalModelManager.modelDir(ctx))
 
-        result.setLength(0)
-        stopped.set(false)
-        isWaitingFinal = false
-        stoppedArtifact = null
-        failedEntryId = ""
-        lastCompletedEntryId = ""
-        lastCompletedDurationMs = 0L
-        asrError = null
-        engine = selected
+        resetRoundState(selected)
 
-        // 先落一条空记录：这样即使下面建连就崩了，历史里也有这条「说过的话」。
         entryId =
             runCatching { VoiceHistory.begin(ctx) }
                 .onFailure { Timber.w(it, "建听写记录失败") }
@@ -259,9 +259,10 @@ object VoiceEngine {
             entryId
                 .takeIf { it.isNotEmpty() }
                 ?.let { VoiceAudio.create(ctx, it) }
+        if (audio == null && selected == AsrEngine.Cloud) {
+            synchronized(fallbackLock) { fallbackPcm = ByteArrayOutputStream() }
+        }
 
-        // 云端才看网：本地模型本来就是为了没网时用。
-        // 没网就不建连，直接进「先录着」，停下之后再走重新识别那条路。
         val online = VoiceNetwork.isOnline(ctx)
         mode =
             when {
@@ -269,10 +270,6 @@ object VoiceEngine {
                 online -> Mode.Online
                 else -> Mode.Offline
             }
-        if (selected == AsrEngine.Cloud && !online) {
-            Log.i(TAG, "当前没有网络：先录音，停止后再识别")
-            asrError = "网络没连上"
-        }
 
         if (selected == AsrEngine.Local) {
             Log.i(TAG, "本地识别：${LocalModelManager.modelDir(ctx).absolutePath}")
@@ -288,66 +285,55 @@ object VoiceEngine {
                         }
 
                         override fun onError(message: String) {
-                            onAsrBroken("本地识别中断：$message")
+                            post { onLocalBroken("本地识别中断：$message") }
                         }
                     },
                 )
             localAsr = local
             local.start()
-        } else if (online) {
-            val client =
-                VolcAsrClient(
-                    VolcAsrClient.Config(
-                        apiKey = key,
-                        resourceId = VoicePrefs.resourceId(ctx),
-                        hotwords = if (VoicePrefs.hotwordsEnabled(ctx)) VoiceDictionary.hotwords(ctx) else emptyList(),
-                        boostingTableId = if (VoicePrefs.hotwordsEnabled(ctx)) VoicePrefs.boostingTableId(ctx) else "",
-                    ),
-                    object : VolcAsrClient.Listener {
-                        override fun onPartial(text: String) = handlePartial(text)
-
-                        override fun onFinal(text: String) {
-                            Log.i(TAG, "服务端终稿到达：${text.length} 字，停止后 ${elapsedSinceStop()}ms")
-                            handleFinal(text)
-                        }
-
-                        override fun onError(message: String) {
-                            // 识别出错**不等于录音出错**：麦克风照旧，
-                            // 这里只记下来，收尾时决定这段音频怎么安置。
-                            onAsrBroken(message)
-                        }
-
-                        override fun onClosed() = Unit
-                    },
+        } else {
+            cloudConfig =
+                VolcAsrClient.Config(
+                    apiKey = key,
+                    resourceId = VoicePrefs.resourceId(ctx),
+                    hotwords = if (VoicePrefs.hotwordsEnabled(ctx)) VoiceDictionary.hotwords(ctx) else emptyList(),
+                    boostingTableId = if (VoicePrefs.hotwordsEnabled(ctx)) VoicePrefs.boostingTableId(ctx) else "",
                 )
-            asr = client
-            client.start()
+            if (online) {
+                connectCloud()
+            } else {
+                Log.i(TAG, "当前没有网络：先本地缓冲录音，网络恢复自动追赶上传")
+                asrError = "网络没连上"
+            }
         }
 
         val rec =
             VoiceRecorder(
                 appContext = ctx.applicationContext,
-                onChunk = {
-                    audio?.write(it)
-                    asr?.feed(it)
-                    localAsr?.feed(it)
+                onChunk = { chunk ->
+                    val writer = audio
+                    if (writer != null) {
+                        writer.write(chunk)
+                    } else if (selected == AsrEngine.Cloud) {
+                        appendFallbackPcm(chunk)
+                    }
+                    if (selected == AsrEngine.Local) {
+                        localAsr?.feed(chunk)
+                    } else {
+                        scheduleCloudPump()
+                    }
                 },
-                // 麦克风自己坏了才是真的没法继续：这一轮到此为止。
                 onError = { finishWithError(it) },
                 onLevel = { level -> post { listener?.onLevel(level) } },
-                // 拿不到麦克风：**不掐掉这一轮**。用户可能本来就在说话，
-                // 也可能对方下一秒就松手。只把原因摆到界面上，让他自己决定继续还是停。
                 onMicBlocked = { reason -> post { listener?.onMicBlocked(reason) } },
                 onMicRecovered = { post { listener?.onMicRecovered() } },
             )
         if (!rec.start()) {
-            asr?.cancel()
+            teardownCloud()
             localAsr?.cancel()
-            asr = null
             localAsr = null
-            // 麦克风根本没起来，这段确实一个字节都没有。
-            // 但**别让它悄无声息地消失**：用户点了「说话」，得知道这句话没进去。
-            // 留一条记录说明原因，历史页能看见，比「点了没反应」强。
+            audio?.finish()
+            audio = null
             entryId
                 .takeIf { it.isNotEmpty() }
                 ?.let { id ->
@@ -362,23 +348,370 @@ object VoiceEngine {
                     failedEntryId = id
                 }
             entryId = ""
+            stopped.set(true)
             post { listener?.onError("麦克风启动失败") }
             return false
         }
         recorder = rec
         isRecording = true
         startedAt = System.currentTimeMillis()
+        if (selected == AsrEngine.Cloud && !online) {
+            armCloudReconnect(ctx)
+        }
         return true
     }
 
-    /** 云端/本地共用的流式结果处理：只保留最后一版，UI 也只认这一版。 */
+    private fun resetRoundState(selected: AsrEngine) {
+        main.removeCallbacksAndMessages(null)
+        teardownCloud()
+        result.setLength(0)
+        stopped.set(false)
+        isWaitingFinal = false
+        stoppedArtifact = null
+        stoppedAudioFile = null
+        failedEntryId = ""
+        lastCompletedEntryId = ""
+        lastCompletedDurationMs = 0L
+        asrError = null
+        uploadProgress = 0f
+        isCatchingUpUpload = false
+        engine = selected
+        cloudConfig = null
+        cloudSentOffset = 0L
+        cloudEosSent = false
+        cloudStreamHealthy = false
+        cloudLastProgressAtMs = 0L
+        cloudReconnectAttempt = 0
+        cloudLastReconnectTriggerAtMs = 0L
+        cloudStopRetryUsed = false
+        cloudAuthFailed = false
+        cloudPumpPending.set(false)
+        synchronized(fallbackLock) { fallbackPcm = null }
+    }
+
+    // ── 云端连接、缓冲发送泵与录音中途自动重连 ─────────────────────────────
+
+    private fun connectCloud() {
+        val cfg = cloudConfig ?: return
+        if (stopped.get() || cloudAuthFailed) return
+
+        // 每次建连都是全新火山会话：发送游标归零，从头补传完整录音，绝不漏断网期间的音频。
+        closeCurrentCloudClientOnly()
+        cloudGen += 1
+        val myGen = cloudGen
+        cloudSentOffset = 0L
+        cloudEosSent = false
+        cloudStreamHealthy = false
+        cloudLastProgressAtMs = SystemClock.elapsedRealtime()
+        main.removeCallbacks(cloudOpenTimeoutTask)
+        main.removeCallbacks(cloudReconnectTask)
+
+        val client =
+            VolcAsrClient(
+                cfg,
+                object : VolcAsrClient.Listener {
+                    override fun onOpen() {
+                        post {
+                            if (myGen != cloudGen || stopped.get()) return@post
+                            main.removeCallbacks(cloudOpenTimeoutTask)
+                            disarmCloudNetworkObserver()
+                            cloudStreamHealthy = true
+                            cloudReconnectAttempt = 0
+                            cloudLastProgressAtMs = SystemClock.elapsedRealtime()
+                            val wasOffline = mode == Mode.Offline || asrError != null
+                            asrError = null
+                            mode = Mode.Online
+                            if (wasOffline) {
+                                Log.i(TAG, "云端连接恢复，开始从本地缓冲追赶上传（已录 ${totalAvailablePcmBytes()}B）")
+                                listener?.onAsrRecovered()
+                            }
+                            pumpCloud()
+                        }
+                    }
+
+                    override fun onPartial(text: String) {
+                        post {
+                            if (myGen != cloudGen || stopped.get()) return@post
+                            handlePartial(text)
+                        }
+                    }
+
+                    override fun onFinal(text: String) {
+                        post {
+                            if (myGen != cloudGen || stopped.get()) return@post
+                            Log.i(TAG, "服务端终稿到达：${text.length} 字，停止后 ${elapsedSinceStop()}ms")
+                            handleFinal(text)
+                        }
+                    }
+
+                    override fun onError(message: String) {
+                        post {
+                            if (myGen != cloudGen || stopped.get()) return@post
+                            onCloudBroken(message)
+                        }
+                    }
+
+                    override fun onClosed() {
+                        post {
+                            if (myGen != cloudGen || stopped.get()) return@post
+                            onCloudBroken("连接被对端关闭")
+                        }
+                    }
+                },
+            )
+        asr = client
+        client.start()
+        main.postDelayed(cloudOpenTimeoutTask, CloudStreamPolicy.OPEN_TIMEOUT_MS)
+    }
+
+    private fun scheduleCloudPump() {
+        if (stopped.get() || engine != AsrEngine.Cloud) return
+        if (cloudPumpPending.compareAndSet(false, true)) {
+            main.post(cloudPumpTask)
+        }
+    }
+
+    /**
+     * 云端音频发送泵（仅在 main 线程运行）。
+     *
+     * 无论是实时录音还是断网恢复后的快进追赶、停录后的收尾补传，全部统一走这一条偏移游标泵：
+     * 只要 `cloudSentOffset < totalAvailablePcmBytes()` 且发送队列低于字节背压窗口，
+     * 就连续取出 3200B 切片送入 WebSocket；没送完就 10ms 后继续下一拍。
+     */
+    private fun pumpCloud() {
+        if (stopped.get() || engine != AsrEngine.Cloud || cloudEosSent) return
+        val client = asr ?: return
+        if (!client.isReady) return
+
+        val totalBytes = totalAvailablePcmBytes()
+        var progressed = false
+        var burst = 0
+        while (
+            !stopped.get() &&
+            cloudSentOffset < totalBytes &&
+            burst < CloudStreamPolicy.CATCHUP_BURST_CHUNKS &&
+            client.queuedBytes() <= CloudStreamPolicy.SEND_WINDOW_BYTES
+        ) {
+            val slice = readAvailablePcmSlice(cloudSentOffset, CloudStreamPolicy.CHUNK_BYTES) ?: break
+            if (slice.isEmpty()) break
+            if (!client.feed(slice)) break
+            cloudSentOffset += slice.size
+            progressed = true
+            burst++
+        }
+
+        if (stopped.get() || asr !== client) return
+
+        val now = SystemClock.elapsedRealtime()
+        if (progressed) {
+            cloudLastProgressAtMs = now
+        }
+
+        val pendingBytes = totalAvailablePcmBytes() - cloudSentOffset
+
+        // 停录后如果还在补传剩余缓冲，向 UI 报告上传进度（短录音一次性送完时不打扰 UI）。
+        if (isWaitingFinal && (isCatchingUpUpload || pendingBytes > CloudStreamPolicy.CHUNK_BYTES * 4)) {
+            isCatchingUpUpload = true
+            updateUploadProgress(CloudStreamPolicy.uploadProgress(cloudSentOffset, totalBytes, eosSent = false))
+        }
+
+        if (isWaitingFinal && pendingBytes <= 0L) {
+            // 整段录音已 100% 送完：发末包，切到「等二遍终稿」看门狗。
+            cloudEosSent = true
+            if (isCatchingUpUpload) {
+                updateUploadProgress(0.95f)
+            }
+            client.stop()
+            main.removeCallbacks(cloudFinalTimeoutTask)
+            main.postDelayed(cloudFinalTimeoutTask, CloudStreamPolicy.FINAL_WAIT_AFTER_EOS_MS)
+            return
+        }
+
+        if (pendingBytes > 0L) {
+            // 弱网停滞探测：连续 8 秒连 1 块都发不出去，视为当前连接已卡死，走断流重连。
+            if (now - cloudLastProgressAtMs > CloudStreamPolicy.STALL_TIMEOUT_MS) {
+                Log.w(TAG, "云端发送持续停滞（已积压 ${pendingBytes}B），主动切换重连")
+                onCloudBroken("网络发送超时")
+                return
+            }
+            if (cloudPumpPending.compareAndSet(false, true)) {
+                main.postDelayed(cloudPumpTask, CloudStreamPolicy.PUMP_INTERVAL_MS)
+            }
+        }
+    }
+
+    /**
+     * 云端识别线断开：**绝不停麦克风，也绝不保留残缺的前半截流式文字**。
+     *
+     * - 录音中：立刻挂系统网络监听 + 指数退避，只要信号恢复就新建连接从 0 秒追赶上传；
+     * - 停录等待中：若尚未补救过且此刻有网，立刻拿完整 WAV 补传 1 次；否则直接优雅落盘入自动队列。
+     */
+    private fun onCloudBroken(message: String) {
+        if (stopped.get()) return
+        Timber.w("云端识别连接断开（recording=$isRecording waitingFinal=$isWaitingFinal）：$message")
+
+        val isAuth = VoiceFailure.isAuth(message)
+        if (isAuth) cloudAuthFailed = true
+
+        // 关键红线：一旦断流，清空半截流式结果！
+        // 唯独「已经全部送完末包、仅仅在等二遍终稿时服务端关闭连接」的边缘情况，
+        // 若手里已有完整的一遍结果，允许直接收尾交卷而不白丢字。
+        val hadCompletePartial =
+            isWaitingFinal &&
+                CloudStreamPolicy.canUsePartialFallback(
+                    streamHealthy = cloudStreamHealthy,
+                    allAudioSent = cloudEosSent,
+                    partialText = result.toString(),
+                )
+        if (hadCompletePartial) {
+            Log.i(TAG, "末包已送完后连接断开，使用完整一遍结果收尾（${result.length} 字）")
+            finish(fromTimeout = true)
+            return
+        }
+
+        closeCurrentCloudClientOnly()
+        cloudSentOffset = 0L
+        cloudEosSent = false
+        cloudStreamHealthy = false
+        result.setLength(0)
+        asrError = message
+        mode = Mode.Offline
+
+        if (isRecording) {
+            // 录音照旧：告诉 UI 正在本地缓冲，并在后台监听网络恢复随时重连追赶。
+            post {
+                listener?.onPartial("")
+                listener?.onAsrDegraded(message)
+            }
+            if (!isAuth) {
+                armCloudReconnect(appContext)
+            }
+            return
+        }
+
+        if (isWaitingFinal) {
+            // 已经停录了：如果还没用过停录补救、非鉴权错且此刻其实有网，拿完整 WAV 再冲一次。
+            if (!isAuth && !cloudStopRetryUsed && VoiceNetwork.isOnline(appContext) && totalAvailablePcmBytes() > 0L) {
+                cloudStopRetryUsed = true
+                isCatchingUpUpload = true
+                updateUploadProgress(0.05f)
+                val budget = CloudStreamPolicy.stopUploadTimeoutMs(totalAvailablePcmBytes())
+                Log.i(TAG, "停录后连接断开但当前有网，用完整录音自动补传 1 次（预算 ${budget}ms）")
+                main.removeCallbacks(cloudFinalTimeoutTask)
+                main.postDelayed(cloudFinalTimeoutTask, budget)
+                connectCloud()
+                return
+            }
+            // 真没网或已补救过：不等了，立刻优雅落盘，交给联网自动补传队列！
+            Log.i(TAG, "停录后无法连上云端，直接落盘等待联网自动补传：$message")
+            finish(fromTimeout = true)
+        }
+    }
+
+    private fun armCloudReconnect(ctx: Context) {
+        if (stopped.get() || !isRecording || cloudAuthFailed) return
+        if (cloudNetworkObserver == null) {
+            cloudNetworkObserver =
+                VoiceNetwork.observeAvailable(ctx) {
+                    post {
+                        if (!stopped.get() && isRecording && asr == null && !cloudAuthFailed) {
+                            tryReconnectCloud(fromNetworkEvent = true)
+                        }
+                    }
+                }
+        }
+        val delayMs = CloudStreamPolicy.reconnectDelayMs(cloudReconnectAttempt)
+        main.removeCallbacks(cloudReconnectTask)
+        main.postDelayed(cloudReconnectTask, delayMs)
+    }
+
+    private fun tryReconnectCloud(fromNetworkEvent: Boolean) {
+        if (stopped.get() || !isRecording || asr != null || cloudAuthFailed) return
+        val now = SystemClock.elapsedRealtime()
+        if (fromNetworkEvent && now - cloudLastReconnectTriggerAtMs < NETWORK_RECONNECT_DEBOUNCE_MS) {
+            return
+        }
+        if (!VoiceNetwork.isOnline(appContext)) {
+            val nextDelay = CloudStreamPolicy.reconnectDelayMs(cloudReconnectAttempt)
+            main.removeCallbacks(cloudReconnectTask)
+            main.postDelayed(cloudReconnectTask, nextDelay)
+            return
+        }
+        cloudLastReconnectTriggerAtMs = now
+        cloudReconnectAttempt += 1
+        Log.i(TAG, "检测到网络可用，发起第 $cloudReconnectAttempt 次录音中自动重连（fromEvent=$fromNetworkEvent）")
+        connectCloud()
+    }
+
+    private fun closeCurrentCloudClientOnly() {
+        main.removeCallbacks(cloudPumpTask)
+        main.removeCallbacks(cloudOpenTimeoutTask)
+        cloudPumpPending.set(false)
+        val old = asr
+        asr = null
+        runCatching { old?.cancel() }
+    }
+
+    private fun disarmCloudNetworkObserver() {
+        val observer = cloudNetworkObserver
+        cloudNetworkObserver = null
+        runCatching { observer?.close() }
+    }
+
+    private fun teardownCloud() {
+        cloudGen += 1
+        main.removeCallbacks(cloudReconnectTask)
+        main.removeCallbacks(cloudFinalTimeoutTask)
+        disarmCloudNetworkObserver()
+        closeCurrentCloudClientOnly()
+    }
+
+    private fun updateUploadProgress(progress: Float) {
+        val clamped = progress.coerceIn(0f, 1f)
+        if (kotlin.math.abs(clamped - uploadProgress) < 0.01f && clamped < 0.95f) return
+        uploadProgress = clamped
+        post { listener?.onUploadProgress(clamped) }
+    }
+
+    private fun appendFallbackPcm(chunk: ByteArray) {
+        synchronized(fallbackLock) {
+            val buf = fallbackPcm ?: return
+            if (buf.size() + chunk.size <= MAX_FALLBACK_PCM_BYTES) {
+                buf.write(chunk)
+            }
+        }
+    }
+
+    private fun totalAvailablePcmBytes(): Long {
+        stoppedAudioFile?.let { return VoiceAudio.pcmBytesOf(it) }
+        audio?.let { return it.writtenPcmBytes() }
+        return synchronized(fallbackLock) { fallbackPcm?.size()?.toLong() ?: 0L }
+    }
+
+    private fun readAvailablePcmSlice(
+        offset: Long,
+        maxBytes: Int,
+    ): ByteArray? {
+        stoppedAudioFile?.let { return VoiceAudio.readPcmSlice(it, offset, maxBytes) }
+        audio?.let { return it.readPcmSlice(offset, maxBytes) }
+        return synchronized(fallbackLock) {
+            val buf = fallbackPcm ?: return null
+            val bytes = buf.toByteArray()
+            if (offset < 0L || offset >= bytes.size) return null
+            val start = offset.toInt()
+            val end = minOf(bytes.size, start + maxBytes)
+            bytes.copyOfRange(start, end)
+        }
+    }
+
+    // ── 本地识别回调与异常 ─────────────────────────────────────────────────
+
     private fun handlePartial(text: String) {
         result.setLength(0)
         result.append(text)
         post { listener?.onPartial(text) }
     }
 
-    /** 云端/本地共用的终稿处理。 */
     private fun handleFinal(text: String) {
         if (text.isNotEmpty()) {
             result.setLength(0)
@@ -387,133 +720,155 @@ object VoiceEngine {
         finish(fromTimeout = false)
     }
 
-    /**
-     * 识别这条线断了：**只把识别停掉，录音继续**。
-     *
-     * 断网、VPN 抖一下、服务端掐连接，都走这里。用户可能还在说话，
-     * 这段声音仍然要完整地留在本机，停下之后再识别。
-     */
-    private fun onAsrBroken(message: String) {
-        if (asr == null && localAsr == null && asrError != null) return
-        Timber.w("识别连接断了，录音继续：$message")
+    private fun onLocalBroken(message: String) {
+        if (localAsr == null && asrError != null) return
+        Timber.w("本地识别中断，录音继续：$message")
         asrError = message
         mode = Mode.Offline
-        val broken = asr
-        asr = null
-        runCatching { broken?.cancel() }
+        result.setLength(0)
         val brokenLocal = localAsr
         localAsr = null
         runCatching { brokenLocal?.cancel() }
-        // 界面上要看得出来「它还在录，只是暂时不出字」，而不是停在旧预览上。
         post {
             listener?.onPartial("")
             listener?.onAsrDegraded(message)
         }
+        if (isWaitingFinal) {
+            finish(fromTimeout = true)
+        }
     }
 
-    /** 停止录音、发结束包，等服务端二遍终稿。等不到就用一遍结果兜底。 */
+    // ── 停止与收尾 ────────────────────────────────────────────────────────
+
     fun stopRecording() {
         if (!isRecording) return
         isRecording = false
         isWaitingFinal = true
         stopAt = System.currentTimeMillis()
-        val waitMs = if (localAsr != null) LOCAL_FINAL_TIMEOUT_MS else FINAL_TIMEOUT_MS
-        Log.i(TAG, "停止录音：等终稿（上限 ${waitMs}ms），当前一遍结果 ${result.length} 字")
+        main.removeCallbacks(cloudReconnectTask)
+        disarmCloudNetworkObserver()
 
-        // 兜底必须先挂上，再做收尾。
-        //
-        // 原来这一行在函数最后：只要 recorder.stop() / asr.stop() 中途抛出，
-        // 定时器就永远挂不上，而 isWaitingFinal 已经为 true、面板已经是 Thinking，
-        // 于是卡死且没有任何恢复路径（Thinking 状态下麦克风键是空操作）。
-        // 兜底排在可能失败的动作之后，就不是兜底了。
-        main.postDelayed({ finish(fromTimeout = true) }, waitMs)
-
-        // 收尾动作各自隔离：任何一个失败都不该连累其余步骤和上面的定时器。
+        // 收尾录音线程与 WAV 文件：此后全部 PCM 都在 stoppedAudioFile 里，发送泵无缝切换读取。
         runCatching { recorder?.stop() }
         recorder = null
-        // 先让音频落定，再等服务端终稿。这里就是这一轮 WAV 的收尾点：
-        // 之后不论是终稿、超时兜底还是出错，用的都是这一份 [stoppedArtifact]。
         stoppedArtifact =
             runCatching { audio?.finish() }
                 .onFailure { Timber.w(it, "停止录音时写盘失败") }
                 .getOrNull()
         audio = null
         stoppedArtifact?.let { artifact ->
+            stoppedAudioFile = VoiceAudio.file(appContext, artifact.fileName)
             runCatching { VoiceHistory.attachAudio(appContext, entryId, artifact) }
             Log.i(TAG, "录音已存：${artifact.fileName}（${artifact.durationMs}ms）")
         }
-        runCatching { asr?.stop() }
-        runCatching { localAsr?.stop() }
-        // 没有识别连接（一开始就没网，或者中途断了）：不必等一个不会来的终稿，
-        // 直接把这段录音安置成「可重试」。等下去只会让面板空转。
-        if (asr == null && localAsr == null && asrError != null) {
-            Log.i(TAG, "本轮没有识别连接，直接收尾：$asrError")
-            finish(fromTimeout = true)
+        post { listener?.onLevel(0f) }
+
+        if (engine == AsrEngine.Local) {
+            Log.i(TAG, "停止本地录音：等终稿（上限 ${LOCAL_FINAL_TIMEOUT_MS}ms）")
+            main.postDelayed(localFinalTimeoutTask, LOCAL_FINAL_TIMEOUT_MS)
+            runCatching { localAsr?.stop() }
+            if (localAsr == null && asrError != null) {
+                finish(fromTimeout = true)
+            }
             return
         }
-        // 停录这一刻波形就该落地，别等终稿或超时。
-        post { listener?.onLevel(0f) }
+
+        // 云端收尾三种分支：
+        val totalBytes = totalAvailablePcmBytes()
+        val activeClient = asr
+        when {
+            // ① 当前连接健康就绪：把剩余缓冲推完再发末包
+            activeClient != null && activeClient.isReady -> {
+                val remaining = (totalBytes - cloudSentOffset).coerceAtLeast(0L)
+                val budget = CloudStreamPolicy.stopUploadTimeoutMs(remaining)
+                Log.i(TAG, "停止云端录音：剩余未传 ${remaining}B，预算 ${budget}ms，当前一遍 ${result.length} 字")
+                main.postDelayed(cloudFinalTimeoutTask, budget)
+                if (remaining > CloudStreamPolicy.CHUNK_BYTES * 4) {
+                    isCatchingUpUpload = true
+                    updateUploadProgress(CloudStreamPolicy.uploadProgress(cloudSentOffset, totalBytes, eosSent = false))
+                }
+                pumpCloud()
+            }
+
+            // ② 连接正在握手中：给足追赶上传预算，onOpen 到了就会立刻从 0 送完
+            activeClient != null -> {
+                val budget = CloudStreamPolicy.stopUploadTimeoutMs(totalBytes)
+                Log.i(TAG, "停止云端录音：连接正在握手，等握手后补传 ${totalBytes}B（预算 ${budget}ms）")
+                if (mode == Mode.Offline || asrError != null || totalBytes > CloudStreamPolicy.CHUNK_BYTES * 15) {
+                    isCatchingUpUpload = true
+                    updateUploadProgress(0.05f)
+                }
+                main.postDelayed(cloudFinalTimeoutTask, budget)
+            }
+
+            // ③ 刚才断网/离线，但停录这一刻其实已经有网了：立刻自动补传一次！
+            !cloudAuthFailed && !cloudStopRetryUsed && totalBytes > 0L && VoiceNetwork.isOnline(appContext) -> {
+                cloudStopRetryUsed = true
+                isCatchingUpUpload = true
+                updateUploadProgress(0.05f)
+                val budget = CloudStreamPolicy.stopUploadTimeoutMs(totalBytes)
+                Log.i(TAG, "停录时网络已恢复，自动发起全量补传 ${totalBytes}B（预算 ${budget}ms）")
+                main.postDelayed(cloudFinalTimeoutTask, budget)
+                connectCloud()
+            }
+
+            // ④ 停录时确实没网（或鉴权错 / 没录到音频）：不空等，直接收尾并交给自动补传队列
+            else -> {
+                Log.i(TAG, "本轮停录时仍无可用连接，直接落盘等待联网自动补传：$asrError")
+                finish(fromTimeout = true)
+            }
+        }
     }
 
-    /**
-     * 立刻收手，**绝不删除音频**。
-     *
-     * 以前这里叫 `cancel()`：`audio.abort()` 删掉写了一半的 WAV、
-     * `discardCurrentEntry()` 删掉记录。可它的调用点里**没有一个是用户说了「不要」**——
-     * 音频焦点被来电抢走、输入法服务被系统回收、界面状态残留自愈，全都走的这一条。
-     * 结果是用户话说到一半被打断，那段声音永久消失，连重新识别的机会都没有。
-     *
-     * 现在一律走 [finish]：有字就上屏，没字就把音频安置成可重试。
-     * 真正一个字节都没录到的时候，[archive] 会留一条失败记录说明原因——
-     * 用户至少知道自己这一轮没留住，而不是什么都没发生。
-     *
-     * **音频只会在一个地方消失**：用户在历史页手动点「删除」。
-     * 录音一旦开始，声音就是用户自己的东西，程序没有资格替他决定不要。
-     */
     fun finishNow() {
         if (!isCapturing()) return
-        // 还在录：先按正常路径停下来（收 WAV、发末包），再立刻交卷。
         if (isRecording) stopRecording()
-        // stopRecording 可能已经因为「根本没有识别连接」自己收过尾了；
-        // finish 里的 stopped 守卫会把重复调用挡掉。
         if (!stopped.get()) finish(fromTimeout = true)
     }
 
-    /**
-     * 这一轮已经说了多少字（流式一遍结果的长度）。
-     *
-     * 界面在「正在整理文字」时用它给个进度感：数字在动，用户就不觉得卡死。
-     */
     val partialLength: Int get() = result.length
 
-    /** 有没有一轮正在进行（录音或等终稿）。 */
     fun isCapturing(): Boolean = isRecording || isWaitingFinal
 
-    /**
-     * 唯一出口。上屏文本可能是服务端终稿，也可能是 3 秒超时后用一遍结果兜底——
-     * 两者行为完全一样，只有日志能区分，所以 [fromTimeout] 必须记下来。
-     *
-     * 还有一种情况也走这里：**从头到尾就没有识别连接**（没网 / 中途断了）。
-     * 那时 [result] 是空的，音频却完整，于是被 [archive] 安置成可重试的记录。
-     */
     private fun finish(fromTimeout: Boolean) {
         if (!stopped.compareAndSet(false, true)) {
             Log.d(TAG, "重复 finish 被忽略（来自${if (fromTimeout) "超时兜底" else "终稿"}）")
             return
         }
         main.removeCallbacksAndMessages(null)
-        val raw = result.toString()
+        val rawCandidate = result.toString()
+        val canUseCandidate =
+            if (!fromTimeout) {
+                true
+            } else if (engine == AsrEngine.Local) {
+                rawCandidate.isNotBlank()
+            } else {
+                // 云端超时 / 提前结束时：只有流一直健康且音频已 100% 送完才允许用一遍结果兜底！
+                CloudStreamPolicy.canUsePartialFallback(
+                    streamHealthy = cloudStreamHealthy,
+                    allAudioSent = cloudEosSent,
+                    partialText = rawCandidate,
+                )
+            }
+        val raw = if (canUseCandidate) rawCandidate else ""
         val asrFailure = asrError
+        val roundEngine = engine
+        val authFailed = cloudAuthFailed
+
         isRecording = false
         isWaitingFinal = false
+        isCatchingUpUpload = false
+        uploadProgress = 0f
         recorder?.stop()
         recorder = null
-        asr?.cancel()
-        asr = null
+        teardownCloud()
         localAsr?.cancel()
         localAsr = null
         result.setLength(0)
+        synchronized(fallbackLock) { fallbackPcm = null }
         val artifact = closedArtifact()
+        stoppedAudioFile = null
+
         val text = raw.trim()
         val punctuationMode = VoicePrefs.punctuationMode(appContext)
         val processed = runCatching { PostProcessor.process(text, appContext) }.getOrDefault(text)
@@ -523,72 +878,86 @@ object VoiceEngine {
         val duration = if (startedAt > 0) System.currentTimeMillis() - startedAt else artifact?.durationMs ?: 0L
         startedAt = 0L
         if (fromTimeout) {
-            Log.w(TAG, "没等到终稿，用一遍流式结果兜底：${text.length} 字，停止后 ${waited}ms")
+            Log.w(TAG, "没等到终稿（usable=$canUseCandidate），最终取 ${text.length} 字，停止后 ${waited}ms")
         } else {
             Log.i(TAG, "终稿上屏：${text.length} 字，停止后 ${waited}ms")
         }
         if (finalText != text) {
             Log.i(TAG, "标点处理（${punctuationMode.label}）：${text.length} → ${finalText.length} 字")
         }
-        archive(artifact, finalText, duration, fromTimeout, error = asrFailure?.takeIf { finalText.isEmpty() })
+        val effectiveError =
+            when {
+                finalText.isNotEmpty() -> null
+                asrFailure != null -> asrFailure
+                fromTimeout && roundEngine == AsrEngine.Cloud -> "等待识别结果超时"
+                else -> null
+            }
+        val archivedStatus =
+            archive(
+                artifact = artifact,
+                finalText = finalText,
+                durationMs = duration,
+                fromTimeout = fromTimeout,
+                error = effectiveError,
+            )
         post { listener?.onLevel(0f) }
+        post { listener?.onUploadProgress(0f) }
+
         if (finalText.isEmpty() && failedEntryId.isNotEmpty()) {
-            // 没转出文字但音频在：别当成功收场，把重试入口递出去。
-            // 断网那种要说清「这段还在，能再识别一次」，而不是报一个错就完。
             val id = failedEntryId
+            val autoRetryEligible =
+                roundEngine == AsrEngine.Cloud &&
+                    !authFailed &&
+                    artifact != null &&
+                    archivedStatus == VoiceHistory.Status.NoNetwork
             val message =
                 when {
+                    autoRetryEligible -> "网络不佳，录音已保存，联网后自动转写"
                     asrFailure != null -> "${VoiceFailure.describe(asrFailure)}，录音已保存"
                     fromTimeout -> "没等到识别结果"
                     else -> "没有识别出文字"
                 }
-            post { listener?.onRetryable(id, message) }
+            post { listener?.onRetryable(id, message, autoRetryEligible) }
         } else {
             post { listener?.onFinal(finalText) }
         }
     }
 
-    /**
-     * **真的失败了**：麦克风坏了、录音中断。识别出错不走这里——那只是识别没了，
-     * 录音还在（见 [onAsrBroken]）。
-     */
     private fun finishWithError(message: String) {
         if (!stopped.compareAndSet(false, true)) return
         main.removeCallbacksAndMessages(null)
         recorder?.stop()
         recorder = null
-        asr?.cancel()
-        asr = null
+        teardownCloud()
         localAsr?.cancel()
         localAsr = null
         result.setLength(0)
+        synchronized(fallbackLock) { fallbackPcm = null }
         isRecording = false
         isWaitingFinal = false
+        isCatchingUpUpload = false
+        uploadProgress = 0f
         Log.e(TAG, "录音失败：$message（停止后 ${elapsedSinceStop()}ms）")
         stopAt = 0L
-        // 失败也要留住：音频收尾、记录标成失败，用户能点重新识别。
         val artifact = closedArtifact()
+        stoppedAudioFile = null
         archive(artifact, "", 0L, fromTimeout = false, error = message)
         post { listener?.onLevel(0f) }
+        post { listener?.onUploadProgress(0f) }
         post { listener?.onError(message) }
     }
 
-    /**
-     * 把这一轮落进历史。
-     *
-     * 成功：有文字，记 Completed。
-     * 失败：哪怕一个字都没有，只要录到了声音就记 Failed —— 万物留痕。
-     */
     private fun archive(
         artifact: VoiceAudio.Artifact?,
         finalText: String,
         durationMs: Long,
         fromTimeout: Boolean,
         error: String? = null,
-    ) {
+    ): VoiceHistory.Status {
         val id = entryId
         entryId = ""
-        if (id.isEmpty()) return
+        if (id.isEmpty()) return VoiceHistory.Status.Failed
+        var resultStatus = VoiceHistory.Status.Failed
         runCatching {
             when {
                 finalText.isNotEmpty() -> {
@@ -596,11 +965,10 @@ object VoiceEngine {
                     VoiceHistory.markCompleted(appContext, id, finalText, durationMs)
                     lastCompletedEntryId = id
                     lastCompletedDurationMs = if (durationMs > 0) durationMs else artifact?.durationMs ?: 0L
+                    resultStatus = VoiceHistory.Status.Completed
                 }
 
                 artifact != null -> {
-                    // 有声音、没文字：留着，标失败。超时兜底也只有音频，
-                    // 说明服务端没给结果，重识别比丢掉强。
                     VoiceHistory.attachAudio(appContext, id, artifact)
                     val message =
                         when {
@@ -609,23 +977,17 @@ object VoiceEngine {
                             else -> "没有识别出文字"
                         }
                     val status =
-                        if (error != null && VoiceFailure.isNetwork(error)) {
-                            VoiceHistory.Status.NoNetwork
-                        } else {
-                            VoiceHistory.Status.Failed
+                        when {
+                            error != null && VoiceFailure.isNetwork(error) -> VoiceHistory.Status.NoNetwork
+                            fromTimeout && engine == AsrEngine.Cloud -> VoiceHistory.Status.NoNetwork
+                            else -> VoiceHistory.Status.Failed
                         }
                     VoiceHistory.markFailed(appContext, id, status, message)
-                    // 递一个「重试」入口给界面：这段录音还在，随时能再识别一次。
                     failedEntryId = id
+                    resultStatus = status
                 }
 
                 else -> {
-                    // 一个字节的音频都没存下、也没识别出东西。
-                    //
-                    // 以前这里直接 `discard`：连记录一起删。可「没存下」和
-                    // 「本来就没有」是两件事——写盘失败时文件可能还在，
-                    // 而用户此刻最需要的是**知道这一轮没留住**，不是悄无声息地回到空闲。
-                    // 现在留一条失败记录，写明原因，让他知道该重说一遍。
                     VoiceHistory.markFailed(
                         appContext,
                         id,
@@ -633,24 +995,21 @@ object VoiceEngine {
                         if (error != null) VoiceFailure.describe(error) else "录音没能保存，这段没留住",
                     )
                     failedEntryId = id
+                    resultStatus = VoiceHistory.Status.Failed
                 }
             }
         }.onFailure { Timber.w(it, "写入听写记录失败") }
+        return resultStatus
     }
 
-    /**
-     * 取这一轮的音频产物。
-     *
-     * 正常停止时 [stopRecording] 已经收尾并放进 [stoppedArtifact]；
-     * 出错时 [finishWithError] 可能先到，那就地收尾。两条路径都只收一次。
-     */
     private fun closedArtifact(): VoiceAudio.Artifact? {
         val pending = audio
         audio = null
         if (pending != null) {
-            stoppedArtifact = runCatching { pending.finish() }
-                .onFailure { Timber.w(it, "录音收尾失败") }
-                .getOrNull()
+            stoppedArtifact =
+                runCatching { pending.finish() }
+                    .onFailure { Timber.w(it, "录音收尾失败") }
+                    .getOrNull()
         }
         val artifact = stoppedArtifact
         stoppedArtifact = null
@@ -665,9 +1024,12 @@ object VoiceEngine {
 
     private const val TAG = "JackVoice"
 
-    /** 停止录音后等云端二遍终稿的上限。 */
-    private const val FINAL_TIMEOUT_MS = 3000L
+    /** 系统网络恢复事件防抖，避免短时间内基站抖动连发重连。 */
+    private const val NETWORK_RECONNECT_DEBOUNCE_MS = 1_500L
+
+    /** 写盘失败时内存缓冲兜底上限（约 5 分钟 16kHz PCM）。 */
+    private const val MAX_FALLBACK_PCM_BYTES = 10 * 1024 * 1024
 
     /** 本地没有网络往返，但可能要排完队里最后几块音频；给 5 秒。 */
-    private const val LOCAL_FINAL_TIMEOUT_MS = 5000L
+    private const val LOCAL_FINAL_TIMEOUT_MS = 5_000L
 }

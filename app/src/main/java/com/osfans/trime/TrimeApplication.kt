@@ -26,6 +26,7 @@ import com.osfans.trime.data.prefs.AppearanceManager
 import com.osfans.trime.data.theme.ColorManager
 import com.osfans.trime.data.theme.ThemeManager
 import com.osfans.trime.ime.voice.VoiceAudio
+import com.osfans.trime.ime.voice.VoiceAutoRetryManager
 import com.osfans.trime.ime.voice.VoiceHistory
 import com.osfans.trime.receiver.RimeIntentReceiver
 import com.osfans.trime.ui.main.LogActivity
@@ -206,6 +207,7 @@ class TrimeApplication : Application() {
             runCatching {
                 val recovered = VoiceAudio.recoverInterrupted(ctx)
                 if (recovered.isNotEmpty()) VoiceHistory.adoptOrphans(ctx, recovered)
+                VoiceAutoRetryManager.init(ctx)
             }.onFailure { Timber.w(it, "恢复上次中断的录音失败") }
             // record last pid for crash logs
             appPrefs.internal.pid.apply {

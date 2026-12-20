@@ -110,6 +110,37 @@ object VoiceAudio {
         @Synchronized
         fun durationMs(): Long = pcmBytes * 1000 / BYTES_PER_SECOND
 
+        /** 已落盘的 PCM 字节数（不含 44 字节 WAV 头）。供云端发送泵按偏移追赶上传。 */
+        @Synchronized
+        fun writtenPcmBytes(): Long = pcmBytes
+
+        /**
+         * 从正在录制的 `.wav.part` 里按 PCM 偏移读一段切片（跳过 44 字节头）。
+         *
+         * 录音与发送共用同一个 [Writer] 锁，[write] 每次写入前都会显式 seek 到文件尾，
+         * 所以这里的只读 seek 不会破坏写入位置，且完全复用内核页缓存，不额外占堆内存。
+         */
+        @Synchronized
+        fun readPcmSlice(
+            offset: Long,
+            maxBytes: Int,
+        ): ByteArray? {
+            if (closed || offset < 0L || offset >= pcmBytes || maxBytes <= 0) return null
+            val toRead = minOf(maxBytes.toLong(), pcmBytes - offset).toInt()
+            if (toRead <= 0) return null
+            return runCatching {
+                raf.seek(WAV_HEADER_BYTES + offset)
+                val buf = ByteArray(toRead)
+                var total = 0
+                while (total < toRead) {
+                    val n = raf.read(buf, total, toRead - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total <= 0) null else if (total == toRead) buf else buf.copyOf(total)
+            }.onFailure { Timber.w(it, "读取录制中音频切片失败 offset=$offset") }.getOrNull()
+        }
+
         @Synchronized
         fun write(pcm: ByteArray) {
             if (closed || pcm.isEmpty()) return
@@ -196,6 +227,40 @@ object VoiceAudio {
             }
         }
         return recovered
+    }
+
+    /** 返回已落盘 WAV 文件的 PCM 有效字节数（跳过 44 字节头）。 */
+    fun pcmBytesOf(file: File): Long = if (file.isFile) (file.length() - WAV_HEADER_BYTES).coerceAtLeast(0L) else 0L
+
+    /**
+     * 按 PCM 偏移分块读取已落盘 WAV（跳过 44 字节头）。
+     *
+     * 避免长录音整段 `readBytes()` 或装箱成 `List<Byte>` 导致 OOM，
+     * 同时供停录后追赶上传与历史重识别流式读取。
+     */
+    fun readPcmSlice(
+        file: File,
+        offset: Long,
+        maxBytes: Int,
+    ): ByteArray? {
+        if (!file.isFile || offset < 0L || maxBytes <= 0) return null
+        val totalPcm = pcmBytesOf(file)
+        if (offset >= totalPcm) return null
+        val toRead = minOf(maxBytes.toLong(), totalPcm - offset).toInt()
+        if (toRead <= 0) return null
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(WAV_HEADER_BYTES + offset)
+                val buf = ByteArray(toRead)
+                var total = 0
+                while (total < toRead) {
+                    val n = raf.read(buf, total, toRead - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                if (total <= 0) null else if (total == toRead) buf else buf.copyOf(total)
+            }
+        }.onFailure { Timber.w(it, "分块读取录音失败：${file.name} offset=$offset") }.getOrNull()
     }
 
     /** 读回 PCM（跳过 WAV 头），给重新识别用。短录音仍可整段读。 */
