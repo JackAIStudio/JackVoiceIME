@@ -17,6 +17,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.osfans.trime.R
 import com.osfans.trime.core.CandidateProto
 import com.osfans.trime.ime.keyboard.InputFeedbackManager
+import com.osfans.trime.ime.keyboard.setOnKeyboardClickListener
 import com.osfans.trime.ui.jackvoice.JvColors
 
 /**
@@ -205,10 +206,9 @@ class CandidatePanelView(
             // 中文候选是给眼睛读的字，19sp 正好；emoji 是图形，得撑到接近格子的高度。
             text.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (emojiGrid) 26f else 19f)
             text.text = items[position].text
-            text.setOnClickListener {
+            text.setOnKeyboardClickListener {
                 val index = holder.bindingAdapterPosition
                 if (index in items.indices) {
-                    InputFeedbackManager.keyPressVibrate(text)
                     onPick?.invoke(index)
                 }
             }

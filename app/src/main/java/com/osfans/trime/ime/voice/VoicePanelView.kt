@@ -16,6 +16,7 @@ import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -26,6 +27,7 @@ import android.widget.TextView
 import com.osfans.trime.R
 import com.osfans.trime.ime.keyboard.GestureFrame
 import com.osfans.trime.ime.keyboard.InputFeedbackManager
+import com.osfans.trime.ime.keyboard.setOnKeyboardClickListener
 import com.osfans.trime.ui.jackvoice.JvColors
 import kotlin.math.abs
 import kotlin.math.exp
@@ -100,8 +102,7 @@ class VoicePanelView(
             setTextColor(JvColors.text)
             background = roundedDrawable(JvColors.keyBg, dp(16))
             isClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onEngineTap?.invoke()
             }
         }
@@ -209,8 +210,7 @@ class VoicePanelView(
                 retryIcon,
                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
             )
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onRetryTap?.invoke()
             }
             contentDescription = "重新识别上一段录音"
@@ -219,8 +219,7 @@ class VoicePanelView(
     private val orb =
         VoiceOrbView(context).apply {
             isClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener(keyCode = null) {
                 onOrbTap?.invoke()
             }
         }
@@ -242,8 +241,7 @@ class VoicePanelView(
             background = roundedDrawable(JvColors.keyBg, dp(13))
             isClickable = true
             visibility = GONE
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onRetryCancel?.invoke()
             }
         }
@@ -324,8 +322,7 @@ class VoicePanelView(
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(8), dp(14), dp(8))
             isClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onClick()
             }
         }
@@ -375,8 +372,7 @@ class VoicePanelView(
             background = roundedDrawable(JvColors.keyBg, dp(KEY_CORNER_DP))
             isClickable = true
             isLongClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 cyclePunctuation()
             }
             setOnLongClickListener {
@@ -433,6 +429,7 @@ class VoicePanelView(
         View(context).apply {
             setBackgroundColor(0x2E000000)
             isClickable = true
+            isSoundEffectsEnabled = false
             setOnClickListener { hidePunctuationMenu() }
             visibility = GONE
         }
@@ -956,8 +953,7 @@ class VoicePanelView(
                     isClickable = true
                     background = ripple()
                     contentDescription = "${mode.label}，${mode.hint}"
-                    setOnClickListener {
-                        InputFeedbackManager.keyPressVibrate(this)
+                    setOnKeyboardClickListener {
                         selectPunctuation(mode)
                     }
                     addView(check, LinearLayout.LayoutParams(dp(30), LayoutParams.MATCH_PARENT))
@@ -1110,10 +1106,7 @@ class VoicePanelView(
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         background = roundedDrawable(JvColors.keyBg, dp(KEY_CORNER_DP))
         isClickable = true
-        setOnClickListener {
-            InputFeedbackManager.keyPressVibrate(this)
-            onClick()
-        }
+        setOnKeyboardClickListener(KeyEvent.KEYCODE_ENTER) { onClick() }
         themedKeys += this to this
     }
 
@@ -1137,6 +1130,7 @@ class VoicePanelView(
                 background = roundedDrawable(JvColors.keyBg, dp(KEY_CORNER_DP))
                 isClickable = true
                 isTrackpad = true
+                onPress = { InputFeedbackManager.keyPressSound(KeyEvent.KEYCODE_SPACE) }
                 onClick = onTap
                 onSlide = { dx, dy, _, _ ->
                     if (dx != 0 || dy != 0) onSpaceSlide?.invoke(dx, dy)
@@ -1213,6 +1207,7 @@ class VoicePanelView(
                 background = roundedDrawable(JvColors.keyBg, dp(KEY_CORNER_DP))
                 isClickable = true
                 isRepeatable = true
+                onPress = { InputFeedbackManager.keyPressSound(KeyEvent.KEYCODE_DEL) }
                 onClick = onRepeat
                 addView(
                     label,

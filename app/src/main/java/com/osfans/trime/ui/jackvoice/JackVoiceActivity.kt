@@ -1889,6 +1889,8 @@ class JackVoiceActivity :
         )
         col.addView(appearance)
 
+        col.addView(KeyboardFeedbackView(this))
+
         col.addView(Jv.sectionLabel(this, "词库云同步"))
         val cloud = Jv.card(this)
         val autoSync = VoicePrefs.glossaryAutoSync(this)

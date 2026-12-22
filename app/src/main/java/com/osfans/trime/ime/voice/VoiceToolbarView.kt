@@ -23,6 +23,7 @@ import android.widget.TextView
 import com.osfans.trime.R
 import com.osfans.trime.core.CandidateProto
 import com.osfans.trime.ime.keyboard.InputFeedbackManager
+import com.osfans.trime.ime.keyboard.setOnKeyboardClickListener
 import com.osfans.trime.ui.jackvoice.JvColors
 import com.osfans.trime.util.AppUtils
 
@@ -95,6 +96,7 @@ class VoiceToolbarView(
                 setBackgroundResource(out.resourceId)
             }
             setPadding(dp(4), 0, dp(12), 0)
+            isSoundEffectsEnabled = false
             val detector =
                 GestureDetector(
                     context,
@@ -180,8 +182,7 @@ class VoiceToolbarView(
     private val expandButton =
         FrameLayout(context).apply {
             isClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onExpandTap?.invoke()
             }
             addView(
@@ -201,8 +202,7 @@ class VoiceToolbarView(
     private val dismissButton =
         FrameLayout(context).apply {
             isClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onDismissComposing?.invoke()
             }
             addView(
@@ -222,8 +222,7 @@ class VoiceToolbarView(
         FrameLayout(context).apply {
             visibility = View.GONE
             isClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onVoiceFromComposing?.invoke()
             }
             addView(
@@ -417,8 +416,7 @@ class VoiceToolbarView(
         onClick: () -> Unit,
     ): FrameLayout = FrameLayout(context).apply {
         isClickable = true
-        setOnClickListener {
-            InputFeedbackManager.keyPressVibrate(this)
+        setOnKeyboardClickListener {
             onClick()
         }
         addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))

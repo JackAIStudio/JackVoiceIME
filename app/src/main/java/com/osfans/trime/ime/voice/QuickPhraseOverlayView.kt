@@ -18,7 +18,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.osfans.trime.ime.keyboard.InputFeedbackManager
+import com.osfans.trime.ime.keyboard.setOnKeyboardClickListener
 import com.osfans.trime.ui.jackvoice.JvColors
 
 /**
@@ -62,8 +62,7 @@ class QuickPhraseOverlayView(
             includeFontPadding = false
             setPadding(dp(14), 0, dp(14), 0)
             isClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onManageTap?.invoke()
             }
         }
@@ -73,8 +72,7 @@ class QuickPhraseOverlayView(
     private val closeButton =
         FrameLayout(context).apply {
             isClickable = true
-            setOnClickListener {
-                InputFeedbackManager.keyPressVibrate(this)
+            setOnKeyboardClickListener {
                 onCloseTap?.invoke()
             }
             addView(
@@ -186,8 +184,7 @@ class QuickPhraseOverlayView(
         setPadding(dp(15), dp(13), dp(14), dp(13))
         background = rippleCard(JvColors.keyBg, dp(13))
         isClickable = true
-        setOnClickListener {
-            InputFeedbackManager.keyPressVibrate(this)
+        setOnKeyboardClickListener {
             onPick?.invoke(phrase)
         }
 
@@ -251,8 +248,7 @@ class QuickPhraseOverlayView(
                 setPadding(dp(20), dp(10), dp(20), dp(10))
                 background = rippleCard(JvColors.keyBg, dp(18))
                 isClickable = true
-                setOnClickListener {
-                    InputFeedbackManager.keyPressVibrate(this)
+                setOnKeyboardClickListener {
                     onManageTap?.invoke()
                 }
             },

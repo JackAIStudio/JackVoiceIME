@@ -15,6 +15,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.osfans.trime.core.CandidateProto
 import com.osfans.trime.ime.keyboard.InputFeedbackManager
+import com.osfans.trime.ime.keyboard.setOnKeyboardClickListener
 import com.osfans.trime.ui.jackvoice.JvColors
 
 /**
@@ -100,8 +101,7 @@ class CandidateStripView(
             background = rounded(JvColors.candidateHighlight, dp(11))
         }
         isClickable = true
-        setOnClickListener {
-            InputFeedbackManager.keyPressVibrate(this)
+        setOnKeyboardClickListener {
             onPick?.invoke(index)
         }
         if (onLongPick != null) {

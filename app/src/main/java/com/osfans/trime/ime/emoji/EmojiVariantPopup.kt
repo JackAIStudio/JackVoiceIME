@@ -12,7 +12,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.PopupWindow
-import com.osfans.trime.ime.keyboard.InputFeedbackManager
+import com.osfans.trime.ime.keyboard.setOnKeyboardClickListener
 import com.osfans.trime.ui.jackvoice.JvColors
 
 /**
@@ -68,8 +68,7 @@ class EmojiVariantPopup(
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
                     setPadding(dp(8), dp(6), dp(8), dp(6))
                     isClickable = true
-                    setOnClickListener {
-                        InputFeedbackManager.keyPressVibrate(this)
+                    setOnKeyboardClickListener {
                         dismiss()
                         onPick(emoji)
                     }

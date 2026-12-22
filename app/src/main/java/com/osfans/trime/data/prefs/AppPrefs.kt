@@ -201,6 +201,7 @@ class AppPrefs(
             100,
             "%",
             defaultLabel = R.string.system_default,
+            useMinAsDefault = true,
         ) { soundOnKeyPress.getValue() }
 
         val useCustomSoundEffect = switch(
@@ -246,6 +247,14 @@ class AppPrefs(
             255,
             defaultLabel = R.string.system_default,
         ) { vibrateOnKeyPress.getValue() }
+
+        // 一起写入，避免输入法或设置页读到新时长配旧振幅。
+        fun setKeyVibration(durationMs: Int, amplitude: Int) {
+            sharedPreferences.edit {
+                putInt(VIBRATION_DURATION, durationMs)
+                putInt(VIBRATION_AMPLITUDE, amplitude)
+            }
+        }
 
         val speakOnKeyPress = switch(R.string.speak_on_keypress, SPEAK_ON_KEYPRESS, false)
         val speakOnCommit = switch(R.string.speak_on_commit, SPEAK_ON_COMMIT, false)
